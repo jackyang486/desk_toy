@@ -390,7 +390,7 @@ void game_process_pending(void)
         printf("[GAME] Starting %s\n", rom_path);
         my_lcd.setRotation(1);
         my_lcd.fillScreen(TFT_BLACK);
-        nofrendo_run_rom(rom_path);
+        //nofrendo_run_rom(rom_path);
         my_lcd.setRotation(0);
     }
     requested_game = "";
@@ -424,7 +424,7 @@ void game_screen_load(SCREEN_LOAD_STAUS status)
                  WiFi.localIP().toString().c_str(), static_cast<unsigned>(kGamepadTcpPort));
     lv_label_set_text(page_head.time_label, text);
     gamepad_start();
-    //game_process_pending();
+    game_process_pending();
     game_files.clear();
     list_start_index = 0;
     board.scanDirEach(game_directory, game_path_sink, &game_files, NES_TYPE);
