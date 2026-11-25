@@ -189,6 +189,7 @@ static void screen_music_event_handler (lv_event_t *e)
             if(play_cont_x >=0) { //当前显示guider_ui.screen_music_player
                 ui_animation(guider_ui.screen_music_player, 500, 0, lv_obj_get_x(guider_ui.screen_music_player), -240, &lv_anim_path_linear, 0, 0, 0, 0, (lv_anim_exec_xcb_t)lv_obj_set_x, NULL, NULL, NULL);
                 ui_animation(guider_ui.screen_music_player_list, 500, 0, lv_obj_get_x(guider_ui.screen_music_player_list), 0, &lv_anim_path_linear, 0, 0, 0, 0, (lv_anim_exec_xcb_t)lv_obj_set_x, NULL, NULL, NULL);
+                music_list_open();
             }
             break;
         }

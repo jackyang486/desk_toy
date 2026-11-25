@@ -34,6 +34,7 @@ void music_random(void){ }
 void music_sequence(void){ }
 void main_sreen_unloaded(void){ }
 void start_connect_wifi(){}
+void music_list_open(void){}
 #endif
 
 void screen_load_test(SCREEN_LOAD_STAUS loadStatus){

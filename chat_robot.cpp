@@ -533,6 +533,7 @@ static void RobotWinLongPressCb(lv_event_t *event) {
 }
 
 void chat_init() {
+  srand(esp_random());  // 每次上电用硬件随机数作种，随机推荐曲目每次开机不同
 
   const button_config_t btn_cfg = {
       .long_press_time = 1000,
@@ -653,6 +654,23 @@ static void ensure_engine_resumed(bool auto_wake_up = true) {
   if (auto_wake_up && engine.GetChatState() == ai_vox::ChatState::kStandby) {
     engine.Advance();  // kStandby → ConnectWebSocket → Listening，自动续上对话
   }
+}
+
+// 把一段文字当作"听到的话"发给服务器（listen/detect，同唤醒词检测的文本路径），
+// 小智会口头回应这段文字 —— 用于歌播完后主动播报提示语。
+// 注意：Advance 建连是异步的，需等 WS 真正建立（进入 Listening）再发，否则发送被丢弃。
+static void chat_send_detect_text(const char* text) {
+  auto& engine = ai_vox::Engine::GetInstance();
+  const uint32_t t0 = millis();
+  while (engine.GetChatState() != ai_vox::ChatState::kListening &&
+         millis() - t0 < 4000) {
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+  char msg[256];
+  snprintf(msg, sizeof(msg),
+           "{\"session_id\":\"\",\"type\":\"listen\",\"state\":\"detect\",\"text\":\"%s\"}",
+           text);
+  engine.SendText(msg);
 }
 
 void chat_loop() {
@@ -816,8 +834,6 @@ void chat_loop() {
           engine.SendMcpCallError(mcp_tool_call_event->id, answer);
         }
       } else if ("self.camera.take_photo" == mcp_tool_call_event->name) {
-        // USB 摄像头拍照识图：拍一帧 JPEG 存 SD → 复用 VisionDescribeImage 上传。
-        // SD_MMC 与音乐解码任务互斥，播歌期间不能拍照
         if (music_audio.is_active()) {
           engine.SendMcpCallError(mcp_tool_call_event->id,
                                   "正在播放音乐，无法使用摄像头，请先等歌曲播完");
@@ -842,27 +858,29 @@ void chat_loop() {
           }
         }
       } else if ("self.music_player.play_song" == mcp_tool_call_event->name) {
-        // 后台播歌：不进音乐页，AI 睡眠后直接在机器人页播，播完自动唤醒
         const auto name_ptr = mcp_tool_call_event->param<std::string>("name");
         if (name_ptr == nullptr || name_ptr->empty()) {
           engine.SendMcpCallError(mcp_tool_call_event->id, "Missing valid argument: name");
         } else {
           const int idx = match_song_index(*name_ptr);
           if (idx < 0) {
-            // 找不到歌：把曲库里前几首带回给 AI，让它口头推荐
             std::string lib;
             const auto& songs = music_player.getMusicPaths();
-            for (size_t i = 0; i < songs.size() && i < 5; i++) {
-              lib += songs.at(i);
-              if (i + 1 < songs.size() && i + 1 < 5) lib += "、";
+            const size_t total = songs.size();
+            if (total > 0) {
+              const size_t win = total < 5 ? total : 5;
+              const size_t start = total <= win ? 0 : rand() % (total - win + 1);
+              for (size_t i = 0; i < win; i++) {
+                lib += songs.at(start + i);
+                if (i + 1 < win) lib += "、";
+              }
             }
             engine.SendMcpCallError(mcp_tool_call_event->id,
                                     "曲库里没有找到\"" + *name_ptr + "\"" +
-                                    (lib.empty() ? "（曲库为空）" : "。曲库现有：" + lib));
+                                    (lib.empty() ? "（曲库为空）" : "。曲库里有一些歌：" + lib));
           } else {
             engine.SendMcpCallResponse(mcp_tool_call_event->id, true);
             g_bg_music_idx = static_cast<uint16_t>(idx);
-            // 显示用：截掉最后的扩展名（文件名格式不统一，不做歌手前缀剥离）
             strncpy(g_bg_music_name, music_player.getMusicPaths().at(idx), sizeof(g_bg_music_name) - 1);
             g_bg_music_name[sizeof(g_bg_music_name) - 1] = '\0';
             char* dot = strrchr(g_bg_music_name, '.');
@@ -874,7 +892,6 @@ void chat_loop() {
     }
   }
 
-  // ---- 后台播歌状态机（聊天任务，不触碰 LVGL） ----
   if (g_bg_music_state == BgMusicState::kWaitListening) {
     // TTS 应答播完 → 引擎转 kListening；会话自然结束则 kStandby。两者都说明扬声器已空闲，
     // 可以让 AI 睡眠并开播（避免 TTS 与音乐同时写 codec）
@@ -929,6 +946,15 @@ void chat_loop() {
       music_audio.end();
       ensure_engine_resumed();
       g_bg_music_state = BgMusicState::kIdle;
+      // 歌播完了：让小智口头提示"xxx 播放完了，要不要再来一首"
+      if (g_bg_music_name[0] != '\0') {
+        char prompt[160];
+        snprintf(prompt, sizeof(prompt),
+                 "《%s》播放完了，请简短告诉我歌曲已播放完毕，并询问我要不要再来一首。",
+                 g_bg_music_name);
+        chat_send_detect_text(prompt);
+        g_bg_music_name[0] = '\0';  // 已播报，防止重复提示
+      }
     }
   }
 

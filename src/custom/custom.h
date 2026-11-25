@@ -85,6 +85,7 @@ void lv_demo_music_resume(void);
 void lv_demo_music_pause(void);
 void weather_play_init(void);
 void show_toast(lv_obj_t *parent, const char *msg);
+void music_list_open(void);
 
 #ifdef __cplusplus
 }
