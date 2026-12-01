@@ -111,8 +111,10 @@ bool usb_disk_can_enter(void) {
     if (music_audio.is_active()) {
         return false;   /* 音乐引擎正占用 SD（含暂停态：文件句柄还开着） */
     }
-    if (Usb_camera::host_started()) {
-        return false;   /* USB OTG 已被摄像头 host 占用（UVC host 与 MSC device 互斥），重启后可用 */
+    if (Usb_camera::otg_touched()) {
+        return false;   /* 本次开机 OTG 曾被摄像头 host 驱动初始化过：S3 上无法在
+                           运行中还给 TinyUSB device（esp32-hal-tinyusb.c 的
+                           usb_otg_deinit 注释），进入也必然枚举失败，重启后可用 */
     }
     return true;
 }
@@ -132,6 +134,17 @@ bool usb_disk_enter(void) {
     if (!s_msc.begin(count, size)) {
         return false;
     }
+    /* 开机后端口一直由硬件 USB-Serial-JTAG 占用，PC 已按它枚举过设备。
+       第一次 USB.begin() 切到 TinyUSB 时描述符变了，但 PC 没收到断开事件
+       就不会重新枚举 → 表现为"第一次进入识别不到，重启再进才正常"。
+       在启动 TinyUSB 前主动把 D+/D- 拉低 ~50ms 模拟拔线（与 core 的
+       usb_switch_to_cdc_jtag 同款手法、反方向），PC 检测到 SE0 断开，
+       TinyUSB 上拉 DP 后按新描述符重新枚举。对已运行过 TinyUSB 的场合无害。 */
+    pinMode(19, OUTPUT_OPEN_DRAIN);   /* USB D- (GPIO19) */
+    pinMode(20, OUTPUT_OPEN_DRAIN);   /* USB D+ (GPIO20) */
+    digitalWrite(19, LOW);
+    digitalWrite(20, LOW);
+    delay(50);
     USB.productName("DeskToy");
     USB.begin();   /* 第一次进入模式时才启动 TinyUSB（从此串口日志的 CDC 让位给 OTG） */
     s_eject_req = false;

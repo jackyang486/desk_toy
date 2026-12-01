@@ -49,4 +49,8 @@ public:
 
 extern MusicAudio music_audio;
 
+// 解码任务是否在跑（音乐页或后台播歌）：给通知音（playMp3）做守卫，
+// 避免通知音与歌曲并发写 codec、切输出时钟
+bool music_is_active(void);
+
 #endif  // __MUSIC_AUDIO_H_

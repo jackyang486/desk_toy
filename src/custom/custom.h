@@ -33,7 +33,7 @@ typedef struct {
     screen_load_callback_t wifi_screen_load;
     screen_load_callback_t photo_screen_load;
     screen_load_callback_t robot_screen_load;
-    screen_load_callback_t fly_mouse_screen_load;
+    screen_load_callback_t camera_screen_load;
     screen_load_callback_t music_screen_load;
     screen_load_callback_t setting_screen_load;
     screen_load_callback_t radio_screen_load;

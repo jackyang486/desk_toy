@@ -13,6 +13,7 @@
 #include "photo_album.h"
 #include "music.h"
 #include "chat_robot.h"
+#include "camera.h"
 #include "wifi_conf.h"
 #include "weather.h"
 #include "ESP32_board.h"
@@ -266,6 +267,7 @@ void lvgl_user_init(void)
     lv_screen_param.wifi_screen_load = wifi_screen_load;
     lv_screen_param.photo_screen_load = photo_win_loaded;
     lv_screen_param.robot_screen_load = robot_win_load;
+    lv_screen_param.camera_screen_load = camera_win_load;
     //lv_screen_param.fly_mouse_screen_load = fly_mouse_win_load;
     lv_screen_param.music_screen_load = music_player_load;
     lv_screen_param.radio_screen_load = radio_win_load;

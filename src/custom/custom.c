@@ -195,7 +195,7 @@ static void udisk_confirm_cb(bool is_confirm, void *user_data)
     (void)user_data;
     if (!is_confirm) return;
     if (!usb_disk_enter()) {
-        show_toast(lv_layer_top(), "启动失败：音乐播放中或SD未挂载");
+        show_toast(lv_layer_top(), "启动失败：音乐播放中、SD未挂载或曾用摄像头(重启可恢复)");
         return;
     }
     udisk_overlay_create();
@@ -688,8 +688,8 @@ void screen_load_execute(lv_obj_t *obj,SCREEN_LOAD_STAUS loadStatus){
         screen_load_method->robot_screen_load(loadStatus);
     }else if(obj == guider_ui.screen_radio){
         screen_load_method->radio_screen_load(loadStatus);
-    }else if(obj == guider_ui.screen_mouse){
-        screen_load_method->fly_mouse_screen_load(loadStatus);
+    }else if(obj == guider_ui.screen_camera){
+        screen_load_method->camera_screen_load(loadStatus);
     }else if(obj == guider_ui.screen_weather){
         screen_load_method->weather_screen_load(loadStatus);
     }else if(obj == guider_ui.screen_anim){

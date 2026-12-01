@@ -41,19 +41,6 @@ void setup_scr_screen_home(lv_ui *ui)
     lv_obj_set_style_image_recolor_opa(ui->screen_home_img_lottie, 0, LV_PART_MAIN|LV_STATE_DEFAULT);
     lv_obj_set_style_image_opa(ui->screen_home_img_lottie, 255, LV_PART_MAIN|LV_STATE_DEFAULT);
 
-    //Write codes screen_home_img_mouse
-    ui->screen_home_img_mouse = lv_image_create(ui->screen_home);
-    lv_obj_set_pos(ui->screen_home_img_mouse, 10, 157);
-    lv_obj_set_size(ui->screen_home_img_mouse, 50, 50);
-    lv_obj_add_flag(ui->screen_home_img_mouse, LV_OBJ_FLAG_CLICKABLE);
-    lv_image_set_src(ui->screen_home_img_mouse, &_mouse_RGB565A8_50x50);
-    lv_image_set_pivot(ui->screen_home_img_mouse, 50,50);
-    lv_image_set_rotation(ui->screen_home_img_mouse, 0);
-
-    //Write style for screen_home_img_mouse, Part: LV_PART_MAIN, State: LV_STATE_DEFAULT.
-    lv_obj_set_style_image_recolor_opa(ui->screen_home_img_mouse, 0, LV_PART_MAIN|LV_STATE_DEFAULT);
-    lv_obj_set_style_image_opa(ui->screen_home_img_mouse, 255, LV_PART_MAIN|LV_STATE_DEFAULT);
-
     //Write codes screen_home_img_radio
     ui->screen_home_img_radio = lv_image_create(ui->screen_home);
     lv_obj_set_pos(ui->screen_home_img_radio, 163, 100);
@@ -144,6 +131,19 @@ void setup_scr_screen_home(lv_ui *ui)
     //Write style for screen_home_img_weather, Part: LV_PART_MAIN, State: LV_STATE_DEFAULT.
     lv_obj_set_style_image_recolor_opa(ui->screen_home_img_weather, 0, LV_PART_MAIN|LV_STATE_DEFAULT);
     lv_obj_set_style_image_opa(ui->screen_home_img_weather, 255, LV_PART_MAIN|LV_STATE_DEFAULT);
+
+    //Write codes screen_home_img_camera
+    ui->screen_home_img_camera = lv_image_create(ui->screen_home);
+    lv_obj_set_pos(ui->screen_home_img_camera, 10, 157);
+    lv_obj_set_size(ui->screen_home_img_camera, 50, 50);
+    lv_obj_add_flag(ui->screen_home_img_camera, LV_OBJ_FLAG_CLICKABLE);
+    lv_image_set_src(ui->screen_home_img_camera, &_Camera_RGB565A8_50x50);
+    lv_image_set_pivot(ui->screen_home_img_camera, 50,50);
+    lv_image_set_rotation(ui->screen_home_img_camera, 0);
+
+    //Write style for screen_home_img_camera, Part: LV_PART_MAIN, State: LV_STATE_DEFAULT.
+    lv_obj_set_style_image_recolor_opa(ui->screen_home_img_camera, 0, LV_PART_MAIN|LV_STATE_DEFAULT);
+    lv_obj_set_style_image_opa(ui->screen_home_img_camera, 255, LV_PART_MAIN|LV_STATE_DEFAULT);
 
     //The custom code of screen_home.
 

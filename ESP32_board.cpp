@@ -6,8 +6,9 @@
 #include "driver/i2s_std.h"
 #include "driver/i2s.h"
 #include "esp_log.h"
-#include "SD_MMC.h"  
+#include "SD_MMC.h"
 #include "src/generated/gui_guider.h"
+#include "music_audio.h"           // music_is_active()：播放通知音前检查音乐解码任务
 #include "components/espressif/esp_audio_codec/esp_mp3_dec.h"
 #include "components/espressif/esp_audio_codec/esp_audio_simple_dec.h"
 
@@ -170,6 +171,13 @@ void Board::board_init(){
 }
 
 void  Board::playMp3(const uint8_t* data, size_t size) {
+  // 通知音（开机/WiFi连上/低电量/调音量）与音乐共用同一个 ES8311 codec：
+  // playMp3 内部的 OpenOutput(16000)→CloseOutput() 会把正以 44.1k 播放的歌的
+  // 输出时钟切成 16k 单声道（歌变调发闷），且两个任务并发 esp_codec_dev_write
+  // 互相穿插 → 歌"断断续续"。音乐解码任务在跑（音乐页或后台播歌）时一律不播。
+  if (music_is_active()) {
+    return;
+  }
   auto ret = esp_mp3_dec_register();
   if (ret != ESP_AUDIO_ERR_OK) {
     printf("Failed to register mp3 decoder: %d\n", ret);

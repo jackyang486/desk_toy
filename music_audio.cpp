@@ -108,6 +108,7 @@ static bool decode_one_file(const char *full_path,
     uint32_t fade_frames = 0;      // 开播淡入总帧数
     uint32_t fade_done = 0;        // 已淡入帧数
     int stall = 0;                 // 连续无产出计数（尾部垃圾数据防死循环）
+    bool reopen_ok = true;         // 输出端重开失败标记：跳过收尾静音（设备已关，写会 abort）
 
     while (ok && g_run) {
         if (g_cmd != PCMD_IDLE) break;                  // 切歌（PLAY）/退出请求（ABORT）：立即停
@@ -153,7 +154,13 @@ static bool decode_one_file(const char *full_path,
                 if (esp_audio_simple_dec_get_info(dec, &info) == ESP_AUDIO_ERR_OK) {
                     pcm_rate = info.sample_rate ? info.sample_rate : 44100;
                     pcm_ch = info.channel ? info.channel : 2;
-                    if (dev) dev->ReopenOutput(pcm_rate, pcm_ch);
+                    // 重开失败（设备被占/时钟不支持）不能再往下写：Write() 会在
+                    // 已关闭的设备上出错并 abort 整机，这里直接结束本次播放
+                    if (dev && !dev->ReopenOutput(pcm_rate, pcm_ch)) {
+                        printf("[player] reopen output failed, stop\n");
+                        reopen_ok = false;
+                        break;
+                    }
                     audio_start = consumed_total;   // 首帧时解码器已消费掉 ID3 等头部
                     info_set = true;
                 }
@@ -192,7 +199,7 @@ static bool decode_one_file(const char *full_path,
 
     if (dec) esp_audio_simple_dec_close(dec);
     // 把 DMA 残尾排空成静音：切歌打断时半帧截断、收尾的咔哒声都消掉
-    if (dev && info_set) {
+    if (dev && info_set && reopen_ok) {
         int16_t z[576] = {0};
         dev->Write(z, 576);
     }
@@ -497,7 +504,11 @@ static void decode_stream(const char *url, const std::shared_ptr<ai_vox::AudioDe
                         const uint32_t rate = info.sample_rate ? info.sample_rate : 44100;
                         const uint8_t ch = info.channel ? info.channel : 2;
                         if (dev && (rate != pcm_rate_cache || ch != pcm_ch_cache)) {
-                            dev->ReopenOutput(rate, ch);
+                            // 重开失败不能再往下写（Write 会在已关设备上 abort 整机）
+                            if (!dev->ReopenOutput(rate, ch)) {
+                                printf("[radio] reopen output failed, stop\n");
+                                break;
+                            }
                             pcm_rate_cache = rate;
                             pcm_ch_cache = ch;
                         }
