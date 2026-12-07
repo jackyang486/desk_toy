@@ -24,6 +24,7 @@
 #include "music.h"
 #include "music_audio.h"
 #include "usb_camera.h"
+#include "fishtank.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -31,6 +32,7 @@
 
 static bool screen_loaded = false;
 static bool has_initial = false;
+static volatile bool g_fishtank_hosting = false;  // 鱼缸页正在承载 AI 会话（apply 定时器在前部用到）
 static std::string g_current_emotion = "";
 static TaskHandle_t g_chat_task_handle = nullptr;
 static volatile bool g_pending_next_photo = false;   // MCP 请求切下一张照片/图（LVGL 线程执行）
@@ -202,6 +204,22 @@ void InitMcpTools() {
                     }
   );
 
+  engine.AddMcpTool("self.fishtank.feed",
+                    "Sprinkle food into the cyber fish tank shown on the screen. "
+                    "The three clownfish (as a school) and the turtle will swim over "
+                    "and eat it; the manta ray and jellyfish ignore food. Use this "
+                    "when the user asks to feed the fish.",
+                    {}
+  );
+
+  engine.AddMcpTool("self.fishtank.status",
+                    "Get the cyber fish tank status: 3 clownfish, 1 manta ray, "
+                    "1 turtle, 2 jellyfish, and how hungry the ones that eat are. "
+                    "Use this when the user asks about the fish tank or whether "
+                    "the fish are hungry.",
+                    {}
+  );
+
   engine.AddMcpTool("self.music_player.play_song",
                     "Play a local song (music stored on the device / SD card) by name. Use this "
                     "when the user asks to play/listen to a song, music, or local music. The "
@@ -256,8 +274,12 @@ void SetEmotion(const std::string& emotion) {
   const char* image_path = (it != emotion_map.end()) ? it->second : "S:/image/neutral.jpg";
 
   if (g_current_emotion != normalized) {
-    lv_obj_set_style_bg_img_src(guider_ui.screen_robot, image_path, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_bg_image_opa(guider_ui.screen_robot, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
+    // 鱼缸页承载会话时 screen_robot 可能尚未创建（直接开机进鱼缸页）：
+    // 跳过写入只记去重标记，表情图等回到机器人页后随下一次表情事件刷新
+    if (guider_ui.screen_robot != nullptr) {
+      lv_obj_set_style_bg_img_src(guider_ui.screen_robot, image_path, LV_PART_MAIN | LV_STATE_DEFAULT);
+      lv_obj_set_style_bg_image_opa(guider_ui.screen_robot, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
+    }
     g_current_emotion = normalized;
   }
 }
@@ -288,7 +310,7 @@ static void chat_ui_apply_timer_cb(lv_timer_t *timer) {
     g_pending_status_valid = false;
     const PendingStatus status = g_pending_status_id;
     g_pending_status_id = PendingStatus::kNone;
-    if (screen_loaded && page_head.time_label != nullptr) {
+    if ((screen_loaded || g_fishtank_hosting) && page_head.time_label != nullptr) {
       switch (status) {
         case PendingStatus::kIdle:          lv_label_set_text(page_head.time_label, "空闲中..."); break;
         case PendingStatus::kLoading:       lv_label_set_text(page_head.time_label, "加载中..."); break;
@@ -532,7 +554,21 @@ static void RobotWinLongPressCb(lv_event_t *event) {
   SetEmotion(kEmotionOrder[index]);
 }
 
-void chat_init() {
+// ============ AI 会话宿主抽象 ============
+// 原本 AI 只挂在机器人页（chat_init 只在首次进机器人页时调用）。现在把
+// "引擎级初始化"与"机器人页专属 UI 挂接"拆开：机器人页与鱼缸页都可以作为
+// AI 会话宿主，进页复用同一套初始化，离页走同一套资源回收。
+
+static bool robot_ui_attached = false;
+static void xiaozhi_chat_task(void *pvParam);     // 定义在文件后部
+static volatile bool g_chat_task_exit = false;    // 离开宿主页：任务在安全点自删（原定义在任务旁）
+
+// 引擎级初始化（与页面无关，进程内只跑一次）：按键设备 / MCP 注册 / 引擎启动 /
+// 消息队列 / UI apply 定时器。不含任何 screen_robot 引用，鱼缸页可安全调用。
+static void chat_engine_init_once() {
+  if (has_initial) return;
+  has_initial = true;
+
   srand(esp_random());  // 每次上电用硬件随机数作种，随机推荐曲目每次开机不同
 
   const button_config_t btn_cfg = {
@@ -572,30 +608,89 @@ void chat_init() {
         ai_vox::Engine::GetInstance().Advance();
       },
       nullptr));
-   lv_obj_set_style_text_font(page_head.time_label, &font_puhui_16_4, LV_PART_MAIN|LV_STATE_DEFAULT);  //lv_font_source_han_sans_normal_16
 
-   // 长按必须绑定到真正可交互的对象，并允许事件冒泡到父对象，否则容器在某些页面状态下不会触发。
-   lv_obj_add_flag(guider_ui.screen_robot, LV_OBJ_FLAG_CLICKABLE);
-   lv_obj_add_event_cb(guider_ui.screen_robot, RobotWinLongPressCb, LV_EVENT_LONG_PRESSED, nullptr);
-   lv_obj_set_style_text_font(guider_ui.screen_robot_label_msg, &font_puhui_16_4,  LV_PART_MAIN|LV_STATE_DEFAULT);
-   SetEmotion("happy");
+  // 开机扫描 SD 卡相册（相册页尚未创建，show_image 内部有空指针保护不会显示），
+  // 供识图模式随机选图；图片列表常驻（识图模式不随页面进出反复扫描）
+  Photo_album::GetInstance().scan_image();
+  // 开机后台扫描曲库（同样不进音乐页、不碰 screen_music），供 MCP "播放xxx歌曲"匹配
+  music_player.scan_songs();
 
-   // 开机扫描 SD 卡相册（相册页尚未创建，show_image 内部有空指针保护不会显示），
-   // 供识图模式随机选图；图片列表常驻（识图模式不随页面进出反复扫描）
-   Photo_album::GetInstance().scan_image();
-   // 开机后台扫描曲库（同样不进音乐页、不碰 screen_music），供 MCP "播放xxx歌曲"匹配
-   music_player.scan_songs();
+  // 聊天消息队列：先于 UI 定时器与聊天任务创建（生产/消费双方都用到）
+  if (g_msg_queue == nullptr) {
+    g_msg_queue = xQueueCreate(kMsgQueueLen, sizeof(char*));
+  }
 
-    // 聊天消息队列：先于 UI 定时器与聊天任务创建（生产/消费双方都用到）
-    if (g_msg_queue == nullptr) {
-      g_msg_queue = xQueueCreate(kMsgQueueLen, sizeof(char*));
-    }
+  // UI 待应用数据消费者：表情/状态文字/聊天消息/MCP 打开相册（LVGL 线程）
+  lv_timer_create(chat_ui_apply_timer_cb, 100, NULL);
+  printf("Free INTERNAL heap: %lu\n", heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  printf("Largest INTERNAL free block: %lu\n", heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+}
 
-    // UI 待应用数据消费者：表情/状态文字/聊天消息/MCP 打开相册（LVGL 线程）
-    lv_timer_create(chat_ui_apply_timer_cb, 100, NULL);
-    printf("Free INTERNAL heap: %lu\n", heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-    printf("Largest INTERNAL free block: %lu\n", heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+// 机器人页专属 UI 挂接（screen_robot 已创建后才可调，只跑一次）：
+// 长按设置入口、消息标签字体、初始表情。鱼缸页不得调用。
+static void robot_ui_attach_once() {
+  if (robot_ui_attached) return;
+  robot_ui_attached = true;
 
+  lv_obj_set_style_text_font(page_head.time_label, &font_puhui_16_4, LV_PART_MAIN|LV_STATE_DEFAULT);  //lv_font_source_han_sans_normal_16
+
+  // 长按必须绑定到真正可交互的对象，并允许事件冒泡到父对象，否则容器在某些页面状态下不会触发。
+  lv_obj_add_flag(guider_ui.screen_robot, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(guider_ui.screen_robot, RobotWinLongPressCb, LV_EVENT_LONG_PRESSED, nullptr);
+  lv_obj_set_style_text_font(guider_ui.screen_robot_label_msg, &font_puhui_16_4,  LV_PART_MAIN|LV_STATE_DEFAULT);
+  SetEmotion("happy");
+}
+
+// 聊天任务只在首次需要时创建（离开页面会自删，回来再建）
+static void chat_task_create_once() {
+  if (g_chat_task_handle != nullptr) return;
+  const BaseType_t xCoreID = 1;
+  const BaseType_t ret = xTaskCreatePinnedToCore(
+                  xiaozhi_chat_task,
+                  "xiaozhi_chat_task",
+                  1024 * 20,
+                  NULL,
+                  2 | portPRIVILEGE_BIT,
+                  &g_chat_task_handle,
+                  xCoreID
+    );
+  if (ret != pdPASS) {
+    g_chat_task_handle = nullptr;  // 创建失败允许下次重试
+  }
+}
+
+// 离开 AI 宿主页（机器人页/鱼缸页）共同的资源回收：
+// 无后台任务占用时挂起引擎、释放 USB 摄像头、聊天任务安全点自删
+static void chat_host_teardown() {
+  if (g_bg_music_state != BgMusicState::kIdle) return;  // 播歌/通话中离页则不动，资源归任务管
+  // 1) 引擎睡眠：收掉输入/输出引擎（音频缓冲）、断 WS、停唤醒检测任务
+  auto& engine = ai_vox::Engine::GetInstance();
+  const auto st = engine.GetChatState();
+  if (st != ai_vox::ChatState::kIdle && st != ai_vox::ChatState::kSuspended &&
+      st != ai_vox::ChatState::kStandby) {
+    engine.Suspend();  // 会话进行中离页：中止并睡眠（异步入队，自然完成）
+  }
+  // 2) USB 摄像头整体释放：USB host 任务 + 全部 PSRAM 缓冲，OTG 归还
+  //    （U 盘模式恢复可用）；下次拍照重新枚举（约 5 秒）
+  Usb_camera::GetInstance().release();
+  // 3) 聊天任务在安全点自删：省 20KB 任务栈（MCP/拍照 HTTP 等都在此栈）
+  g_chat_task_exit = true;
+}
+
+// 进入鱼缸页：确保 AI 引擎/聊天任务就绪。无 WiFi 返回 false（鱼缸照常游，AI 不可用）。
+// 引擎若在之前离页时被挂起，按按钮 Advance 即可唤醒（与机器人页行为一致）。
+bool chat_fishtank_enter(void) {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  g_fishtank_hosting = true;
+  chat_engine_init_once();
+  chat_task_create_once();
+  return true;
+}
+
+// 离开鱼缸页：与机器人页离页相同的回收
+void chat_fishtank_leave(void) {
+  g_fishtank_hosting = false;
+  chat_host_teardown();
 }
 
 // UI 更新只写待应用缓冲/枚举（由 chat_ui_apply_timer_cb 在 LVGL 线程真正应用），
@@ -857,6 +952,14 @@ void chat_loop() {
             engine.SendMcpCallError(mcp_tool_call_event->id, err);
           }
         }
+      } else if ("self.fishtank.feed" == mcp_tool_call_event->name) {
+        // 投喂走 pending 标志：LVGL 定时器里生成鱼食控件（不在聊天线程动 UI）
+        fishtank_request_feed();
+        engine.SendMcpCallResponse(mcp_tool_call_event->id, "鱼食已撒进鱼缸，鱼群正游过去吃");
+      } else if ("self.fishtank.status" == mcp_tool_call_event->name) {
+        char tank_buf[160];
+        fishtank_status_text(tank_buf, sizeof(tank_buf));
+        engine.SendMcpCallResponse(mcp_tool_call_event->id, tank_buf);
       } else if ("self.music_player.play_song" == mcp_tool_call_event->name) {
         const auto name_ptr = mcp_tool_call_event->param<std::string>("name");
         if (name_ptr == nullptr || name_ptr->empty()) {
@@ -961,9 +1064,7 @@ void chat_loop() {
   vTaskDelay(pdMS_TO_TICKS(10));
 }
 
-static volatile bool g_chat_task_exit = false;  // 离开聊天页：任务在安全点自删（省 20KB 栈）
-
-void xiaozhi_chat_task(void *pvParam){
+static void xiaozhi_chat_task(void *pvParam){
   while(1) {
      chat_loop();
      // 安全点自删：chat_loop 已完整返回（C++ 锁全部出作用域、无阻塞调用），
@@ -984,26 +1085,9 @@ void robot_win_load(SCREEN_LOAD_STAUS loadstatus){
           return;
         }
         screen_loaded = true;
-        if(!has_initial){
-            chat_init();
-            has_initial = true;
-        }
-        // 任务常驻，只在首次进入时创建，避免重复进入页面叠加多个任务
-        if (g_chat_task_handle == nullptr) {
-          const BaseType_t xCoreID = 1;
-          const BaseType_t ret = xTaskCreatePinnedToCore(
-                          xiaozhi_chat_task,
-                          "xiaozhi_chat_task",
-                          1024 * 20,
-                          NULL,
-                          2 | portPRIVILEGE_BIT,
-                          &g_chat_task_handle,
-                          xCoreID
-            );
-          if (ret != pdPASS) {
-            g_chat_task_handle = nullptr;  // 创建失败允许下次重试
-          }
-        }
+        chat_engine_init_once();
+        robot_ui_attach_once();
+        chat_task_create_once();
    }else{
         screen_loaded = false;
         // 离开机器人页：屏幕对象即将销毁/重建，识图模式显示状态失效，复位防止下次进页卡在"表情不显示"
@@ -1013,20 +1097,7 @@ void robot_win_load(SCREEN_LOAD_STAUS loadstatus){
         g_pending_capture_show = false;
         g_pending_next_photo = false;
         g_current_emotion.clear();   // 清空表情去重标记，下次进页强制重绘表情
-        // ---- 无后台任务占用时尽量释放资源（播歌/通话中离页则不动，资源归任务管）----
-        if (g_bg_music_state == BgMusicState::kIdle) {
-          // 1) 引擎睡眠：收掉输入/输出引擎（音频缓冲）、断 WS、停唤醒检测任务
-          auto& engine = ai_vox::Engine::GetInstance();
-          const auto st = engine.GetChatState();
-          if (st != ai_vox::ChatState::kIdle && st != ai_vox::ChatState::kSuspended &&
-              st != ai_vox::ChatState::kStandby) {
-            engine.Suspend();  // 会话进行中离页：中止并睡眠（异步入队，自然完成）
-          }
-          // 2) USB 摄像头整体释放：USB host 任务 + 全部 PSRAM 缓冲，OTG 归还
-          //    （U 盘模式恢复可用）；下次拍照重新枚举（约 5 秒）
-          Usb_camera::GetInstance().release();
-          // 3) 聊天任务在安全点自删：省 20KB 任务栈（MCP/拍照 HTTP 等都在此栈）
-          g_chat_task_exit = true;
-        }
+        // 无后台任务占用时挂起引擎、释放摄像头、聊天任务自删（播歌/通话中离页则不动）
+        chat_host_teardown();
    }
 }

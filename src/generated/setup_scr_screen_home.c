@@ -145,6 +145,19 @@ void setup_scr_screen_home(lv_ui *ui)
     lv_obj_set_style_image_recolor_opa(ui->screen_home_img_camera, 0, LV_PART_MAIN|LV_STATE_DEFAULT);
     lv_obj_set_style_image_opa(ui->screen_home_img_camera, 255, LV_PART_MAIN|LV_STATE_DEFAULT);
 
+    //Write codes screen_home_img_fish
+    ui->screen_home_img_fish = lv_image_create(ui->screen_home);
+    lv_obj_set_pos(ui->screen_home_img_fish, 10, 220);
+    lv_obj_set_size(ui->screen_home_img_fish, 50, 50);
+    lv_obj_add_flag(ui->screen_home_img_fish, LV_OBJ_FLAG_CLICKABLE);
+    lv_image_set_src(ui->screen_home_img_fish, &_Fish_RGB565A8_50x50);
+    lv_image_set_pivot(ui->screen_home_img_fish, 50,50);
+    lv_image_set_rotation(ui->screen_home_img_fish, 0);
+
+    //Write style for screen_home_img_fish, Part: LV_PART_MAIN, State: LV_STATE_DEFAULT.
+    lv_obj_set_style_image_recolor_opa(ui->screen_home_img_fish, 0, LV_PART_MAIN|LV_STATE_DEFAULT);
+    lv_obj_set_style_image_opa(ui->screen_home_img_fish, 255, LV_PART_MAIN|LV_STATE_DEFAULT);
+
     //The custom code of screen_home.
 
 

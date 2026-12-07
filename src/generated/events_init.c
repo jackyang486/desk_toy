@@ -643,6 +643,20 @@ static void screen_home_img_camera_event_handler (lv_event_t *e)
     }
 }
 
+static void screen_home_img_fish_event_handler (lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    switch (code) {
+    case LV_EVENT_CLICKED:
+    {
+        ui_load_scr_animation(&guider_ui, &guider_ui.screen_fishtank, guider_ui.screen_fishtank_del, &guider_ui.screen_home_del, setup_scr_screen_fishtank, LV_SCR_LOAD_ANIM_OVER_LEFT, 500, 200, true, false);
+        break;
+    }
+    default:
+        break;
+    }
+}
+
 void events_init_screen_home (lv_ui *ui)
 {
     lv_obj_add_event_cb(ui->screen_home, screen_home_event_handler, LV_EVENT_ALL, ui);
@@ -655,6 +669,7 @@ void events_init_screen_home (lv_ui *ui)
     lv_obj_add_event_cb(ui->screen_home_img_game, screen_home_img_game_event_handler, LV_EVENT_ALL, ui);
     lv_obj_add_event_cb(ui->screen_home_img_weather, screen_home_img_weather_event_handler, LV_EVENT_ALL, ui);
     lv_obj_add_event_cb(ui->screen_home_img_camera, screen_home_img_camera_event_handler, LV_EVENT_ALL, ui);
+    lv_obj_add_event_cb(ui->screen_home_img_fish, screen_home_img_fish_event_handler, LV_EVENT_ALL, ui);
 }
 
 static void screen_game_event_handler (lv_event_t *e)
@@ -753,6 +768,55 @@ static void screen_camera_event_handler (lv_event_t *e)
 void events_init_screen_camera (lv_ui *ui)
 {
     lv_obj_add_event_cb(ui->screen_camera, screen_camera_event_handler, LV_EVENT_ALL, ui);
+}
+
+static void screen_fishtank_event_handler (lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    switch (code) {
+    case LV_EVENT_CLICKED:
+    {
+        lv_point_t p = {0, 0};
+        lv_indev_t *indev = lv_indev_active();
+        if (indev != NULL) {
+            lv_indev_get_point(indev, &p);
+            fishtank_on_tap(p.x, p.y);
+        }
+        break;
+    }
+    case LV_EVENT_SCREEN_UNLOAD_START:
+    {
+        screen_load_execute(lv_screen_active(),UNLOAD);
+        break;
+    }
+    case LV_EVENT_SCREEN_LOADED:
+    {
+        screen_load_execute(lv_screen_active(),LOADED);
+        break;
+    }
+    case LV_EVENT_GESTURE:
+    {
+        lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_active());
+        switch(dir) {
+        case LV_DIR_RIGHT:
+        {
+            lv_indev_wait_release(lv_indev_active());
+            ui_load_scr_animation(&guider_ui, &guider_ui.screen_home, guider_ui.screen_home_del, &guider_ui.screen_fishtank_del, setup_scr_screen_home, LV_SCR_LOAD_ANIM_OVER_RIGHT, 500, 200, true, false);
+            break;
+        }
+        default:
+            break;
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+void events_init_screen_fishtank (lv_ui *ui)
+{
+    lv_obj_add_event_cb(ui->screen_fishtank, screen_fishtank_event_handler, LV_EVENT_ALL, ui);
 }
 
 

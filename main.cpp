@@ -22,6 +22,7 @@
 #include "radio.h"
 #include "lottie.h"
 #include "game.h"
+#include "fishtank.h"
 #include "battery.h"
 
 /*==================== NTP 时间同步（已从 weather.cpp 迁移到此处） ====================*/
@@ -268,12 +269,12 @@ void lvgl_user_init(void)
     lv_screen_param.photo_screen_load = photo_win_loaded;
     lv_screen_param.robot_screen_load = robot_win_load;
     lv_screen_param.camera_screen_load = camera_win_load;
-    //lv_screen_param.fly_mouse_screen_load = fly_mouse_win_load;
     lv_screen_param.music_screen_load = music_player_load;
     lv_screen_param.radio_screen_load = radio_win_load;
     lv_screen_param.lottie_screen_load = lottie_page_load;
     lv_screen_param.weather_screen_load = weather_screen_load;
     lv_screen_param.game_screen_load = game_screen_load;
+    lv_screen_param.fishtank_screen_load = fishtank_screen_load;
     screen_load_register(&lv_screen_param);
 
     setup_ui(&guider_ui);
@@ -341,7 +342,7 @@ static void time_update_cb(lv_timer_t *t) {
     (void)t;
     // 顶栏 WiFi 状态（图标/文字）跟着这个定时器一起刷，省掉一个常驻 LVGL 定时器
     wifi_head_ui_update();
-    if (!(lv_screen_active() == guider_ui.screen_game) && !(lv_screen_active() == guider_ui.screen_robot) && !(lv_screen_active() == guider_ui.screen_music)){
+    if (!(lv_screen_active() == guider_ui.screen_game) && !(lv_screen_active() == guider_ui.screen_robot) && !(lv_screen_active() == guider_ui.screen_music) && !(lv_screen_active() == guider_ui.screen_fishtank)){
         // NTP 还没同步成功时不刷新，避免顶栏先闪一个 1970 的开机秒数
         if (!ntp_time_ready) return;
         time_t n = now();
