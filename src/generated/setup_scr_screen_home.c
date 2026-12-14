@@ -25,8 +25,11 @@ void setup_scr_screen_home(lv_ui *ui)
 
     //Write style for screen_home, Part: LV_PART_MAIN, State: LV_STATE_DEFAULT.
     lv_obj_set_style_bg_opa(ui->screen_home, 255, LV_PART_MAIN|LV_STATE_DEFAULT);
-    lv_obj_set_style_bg_color(ui->screen_home, lv_color_hex(0xd9f9e3), LV_PART_MAIN|LV_STATE_DEFAULT);
-    lv_obj_set_style_bg_grad_dir(ui->screen_home, LV_GRAD_DIR_NONE, LV_PART_MAIN|LV_STATE_DEFAULT);
+    lv_obj_set_style_bg_color(ui->screen_home, lv_color_hex(0xFF9A44), LV_PART_MAIN|LV_STATE_DEFAULT);
+    lv_obj_set_style_bg_grad_dir(ui->screen_home, LV_GRAD_DIR_VER, LV_PART_MAIN|LV_STATE_DEFAULT);
+    lv_obj_set_style_bg_grad_color(ui->screen_home, lv_color_hex(0xFC6076), LV_PART_MAIN|LV_STATE_DEFAULT);
+    lv_obj_set_style_bg_main_stop(ui->screen_home, 0, LV_PART_MAIN|LV_STATE_DEFAULT);
+    lv_obj_set_style_bg_grad_stop(ui->screen_home, 255, LV_PART_MAIN|LV_STATE_DEFAULT);
 
     //Write codes screen_home_img_lottie
     ui->screen_home_img_lottie = lv_image_create(ui->screen_home);

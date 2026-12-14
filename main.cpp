@@ -24,6 +24,7 @@
 #include "game.h"
 #include "fishtank.h"
 #include "battery.h"
+#include "power_on_notice.h"
 
 /*==================== NTP 时间同步（已从 weather.cpp 迁移到此处） ====================*/
 // NTP服务器
@@ -114,10 +115,6 @@ static void ntp_sync_task(void *param) {
 // WiFi 连上后由 wifi_conf.cpp 调用
 void wifi_udp_init(void) {
   ntpUdp.begin(NTP_LOCAL_PORT);
-  // 不使用 setSyncProvider：now() 一旦注册了 provider，就可能在任意调用点
-  // （包括 Arduino loop()）触发 getNtpTime()，而该函数内含阻塞式 DNS + 最长 1.5s
-  // 等待，会直接把调用线程卡死。改为后台任务定时同步 + setTime()，
-  // 让 now() 退化为纯本地计算，永不阻塞。
   if (!ntp_task_started) {
     ntp_task_started = true;
     if (ntp_udp_mutex == NULL) ntp_udp_mutex = xSemaphoreCreateMutex();
@@ -321,6 +318,7 @@ void setup() {
       printf("[TASK] Failed to create UI task\n");
       abort();
   }
+  board.playMp3(power_on_notice, power_on_notice_len);
 }
 
 // ============ LVGL 心跳归属交接 ============

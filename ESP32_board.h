@@ -130,6 +130,7 @@ class Board{
     std::vector<WifiInfo> wifi_list_;
     bool wifi_scanning_;
     SemaphoreHandle_t wifi_scan_mutex_;
+    SemaphoreHandle_t mp3_mutex_;    // 串行化 playMp3：解码器注册/codec 输出时钟是全局资源
     void i2c_driver_init(const gpio_num_t sda_pin,const gpio_num_t scl_pin);
     void i2s_driver_init(void);
     void init_sd_card(void);

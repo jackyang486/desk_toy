@@ -11,7 +11,6 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstdio>
-#include <cstring>
 #include <vector>
 
 static const char *game_directory = "S:/game";
@@ -47,53 +46,18 @@ static uint32_t controller_state = 0xFFFFFFFF;   // 按键位图，bit=0 表示�
 
 static WiFiServer gamepad_server(kGamepadTcpPort);
 static WiFiClient gamepad_client;
-static String gamepad_text_line;   // 文本帧（JSON）的行缓冲
 static TaskHandle_t gamepad_task_handle = nullptr;   // 不加 volatile：stop() 要把它的地址传给 xTaskCreate
 static bool volatile gamepad_task_stop = false;
 static bool volatile gamepad_client_connected = false;
 static bool gamepad_started = false;
 
-static void gamepad_apply_pressed(uint32_t pressed)
+static void gamepad_apply_report(const uint8_t *report)
 {
+    const uint32_t pressed = static_cast<uint32_t>(report[0]) |
+                             (static_cast<uint32_t>(report[1]) << 8);
     portENTER_CRITICAL(&controller_mux);
     controller_state = 0xFFFFFFFF ^ (pressed & 0x3FF);
     portEXIT_CRITICAL(&controller_mux);
-}
-
-static void gamepad_apply_report(const uint8_t *report)
-{
-    // 小端 2 字节：byte0 = bit0..7，byte1 = bit8..9
-    const uint32_t pressed = static_cast<uint32_t>(report[0]) |
-                             (static_cast<uint32_t>(report[1]) << 8);
-    gamepad_apply_pressed(pressed);
-}
-
-/* 文本帧（备用 / 调试）：{"type":"nes_gamepad","bitmap":65}\n
-   用串口/网络调试助手手敲一行就能验证链路，不依赖 App 的 hex 编码是否一致。
-   必须是 '{' 开头才会走文本分支，否则按 2 字节二进制解析。 */
-static bool gamepad_apply_text(const char *line)
-{
-    const char *value = strstr(line, "bitmap");
-    if (value) {
-        value = strchr(value, ':');
-        if (!value) {
-            return false;
-        }
-        ++value;
-    } else {
-        value = line;
-    }
-    while (*value == ' ' || *value == '\t') {
-        ++value;
-    }
-
-    char *end = nullptr;
-    const long pressed = strtol(value, &end, 0);
-    if (end == value) {
-        return false;
-    }
-    gamepad_apply_pressed(pressed > 0 ? static_cast<uint32_t>(pressed) : 0);
-    return true;
 }
 
 static void gamepad_reset_state(void)
@@ -106,7 +70,6 @@ static void gamepad_reset_state(void)
 static void gamepad_tcp_task(void *)
 {
     uint32_t last_rx = millis();
-    static uint32_t last_logged_state = 0xFFFFFFFF;
 
     for (;;) {
         if (gamepad_task_stop) {
@@ -127,7 +90,6 @@ static void gamepad_tcp_task(void *)
             incoming.setTimeout(1);
             gamepad_client = incoming;
             gamepad_client_connected = true;
-            gamepad_text_line = "";
             last_rx = millis();
             printf("[GAME] gamepad client %s\n", gamepad_client.remoteIP().toString().c_str());
             vTaskDelay(pdMS_TO_TICKS(2));
@@ -140,7 +102,6 @@ static void gamepad_tcp_task(void *)
             }
             gamepad_client.stop();
             gamepad_client_connected = false;
-            gamepad_text_line = "";
             gamepad_reset_state();
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
@@ -151,55 +112,24 @@ static void gamepad_tcp_task(void *)
             last_rx = millis();
         }
 
-        // 只认 '{' 开头的 JSON 文本帧。别用"是不是数字"来判断：
-        // 二进制帧的低字节可能是 0x30~0x39（例如 Select+Start = 0x30），会被误判成文本。
-        const int head = gamepad_client.peek();
-        if (head == '{') {
-            // 文本帧：按行读取，读满一行再解析
-            while (gamepad_client.available() > 0) {
-                const int ch = gamepad_client.read();
-                if (ch < 0) {
+        const int available = gamepad_client.available();
+        if (available >= 2) {
+            // 客户端发得比我们读得快时只保留最新一帧：手柄输入宁可丢帧也不要延迟。
+            uint8_t scratch[64];
+            int drop = available - 2;
+            while (drop > 0) {
+                const size_t want = drop > 64 ? 64 : static_cast<size_t>(drop);
+                const int got = gamepad_client.read(scratch, want);
+                if (got <= 0) {
                     break;
                 }
-                if (ch == '\n' || ch == '\r') {
-                    if (gamepad_text_line.length()) {
-                        gamepad_apply_text(gamepad_text_line.c_str());
-                        gamepad_text_line = "";
-                    }
-                    break;
-                }
-                if (gamepad_text_line.length() < 128) {
-                    gamepad_text_line += static_cast<char>(ch);
-                }
+                drop -= got;
             }
-            last_rx = millis();
-        } else {
-            const int available = gamepad_client.available();
-            if (available >= 2) {
-                // 客户端发得比我们读得快时只保留最新一帧：手柄输入宁可丢帧也不要延迟。
-                uint8_t scratch[64];
-                int drop = available - 2;
-                while (drop > 0) {
-                    const size_t want = drop > 64 ? 64 : static_cast<size_t>(drop);
-                    const int got = gamepad_client.read(scratch, want);
-                    if (got <= 0) {
-                        break;
-                    }
-                    drop -= got;
-                }
-                uint8_t report[2];
-                if (gamepad_client.read(report, 2) == 2) {
-                    gamepad_apply_report(report);
-                    last_rx = millis();
-                }
+            uint8_t report[2];
+            if (gamepad_client.read(report, 2) == 2) {
+                gamepad_apply_report(report);
+                last_rx = millis();
             }
-        }
-
-        // 按键状态变化打一条日志：串口上一眼就能看出到底收没收着、收到的是什么
-        if (controller_state != last_logged_state) {
-            last_logged_state = controller_state;
-            printf("[GAME] gamepad bitmap 0x%03X\n",
-                   static_cast<unsigned>((~controller_state) & 0x3FF));
         }
 
         if (millis() - last_rx > kGamepadClientTimeoutMs) {
@@ -406,7 +336,10 @@ bool game_is_active(void)
 
 void game_screen_load(SCREEN_LOAD_STAUS status)
 {
-    // UNLOAD 必须先处理：否则 WiFi 掉线时直接 return，任务和 server 会一直留着
+    if(WiFi.status() != WL_CONNECTED){
+          show_toast(lv_scr_act(), "WIFI未连接!");
+          return;
+    }
     if (status == UNLOAD) {
         // 退出游戏界面：停掉 TCP server 和收包任务
         gamepad_stop();
@@ -414,10 +347,6 @@ void game_screen_load(SCREEN_LOAD_STAUS status)
     }
     if (status != LOADED) {
         return;
-    }
-    if(WiFi.status() != WL_CONNECTED){
-          show_toast(lv_scr_act(), "WIFI未连接!");
-          return;
     }
     char text[64];
     snprintf(text, sizeof(text), "%s:%u [%s]",

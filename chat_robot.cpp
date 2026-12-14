@@ -24,7 +24,6 @@
 #include "music.h"
 #include "music_audio.h"
 #include "usb_camera.h"
-#include "fishtank.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -32,7 +31,7 @@
 
 static bool screen_loaded = false;
 static bool has_initial = false;
-static volatile bool g_fishtank_hosting = false;  // 鱼缸页正在承载 AI 会话（apply 定时器在前部用到）
+static volatile bool g_fishtank_active = false;   // 当前在鱼缸页：屏蔽 boot 键的 AI 唤醒
 static std::string g_current_emotion = "";
 static TaskHandle_t g_chat_task_handle = nullptr;
 static volatile bool g_pending_next_photo = false;   // MCP 请求切下一张照片/图（LVGL 线程执行）
@@ -204,22 +203,6 @@ void InitMcpTools() {
                     }
   );
 
-  engine.AddMcpTool("self.fishtank.feed",
-                    "Sprinkle food into the cyber fish tank shown on the screen. "
-                    "The three clownfish (as a school) and the turtle will swim over "
-                    "and eat it; the manta ray and jellyfish ignore food. Use this "
-                    "when the user asks to feed the fish.",
-                    {}
-  );
-
-  engine.AddMcpTool("self.fishtank.status",
-                    "Get the cyber fish tank status: 3 clownfish, 1 manta ray, "
-                    "1 turtle, 2 jellyfish, and how hungry the ones that eat are. "
-                    "Use this when the user asks about the fish tank or whether "
-                    "the fish are hungry.",
-                    {}
-  );
-
   engine.AddMcpTool("self.music_player.play_song",
                     "Play a local song (music stored on the device / SD card) by name. Use this "
                     "when the user asks to play/listen to a song, music, or local music. The "
@@ -310,7 +293,7 @@ static void chat_ui_apply_timer_cb(lv_timer_t *timer) {
     g_pending_status_valid = false;
     const PendingStatus status = g_pending_status_id;
     g_pending_status_id = PendingStatus::kNone;
-    if ((screen_loaded || g_fishtank_hosting) && page_head.time_label != nullptr) {
+    if (screen_loaded && page_head.time_label != nullptr) {
       switch (status) {
         case PendingStatus::kIdle:          lv_label_set_text(page_head.time_label, "空闲中..."); break;
         case PendingStatus::kLoading:       lv_label_set_text(page_head.time_label, "加载中..."); break;
@@ -556,15 +539,15 @@ static void RobotWinLongPressCb(lv_event_t *event) {
 
 // ============ AI 会话宿主抽象 ============
 // 原本 AI 只挂在机器人页（chat_init 只在首次进机器人页时调用）。现在把
-// "引擎级初始化"与"机器人页专属 UI 挂接"拆开：机器人页与鱼缸页都可以作为
-// AI 会话宿主，进页复用同一套初始化，离页走同一套资源回收。
+// "引擎级初始化"与"机器人页专属 UI 挂接"拆开：机器人页是唯一 AI 会话宿主，
+// 进页复用同一套初始化，离页走同一套资源回收；鱼缸页不参与 AI 会话。
 
 static bool robot_ui_attached = false;
 static void xiaozhi_chat_task(void *pvParam);     // 定义在文件后部
 static volatile bool g_chat_task_exit = false;    // 离开宿主页：任务在安全点自删（原定义在任务旁）
 
 // 引擎级初始化（与页面无关，进程内只跑一次）：按键设备 / MCP 注册 / 引擎启动 /
-// 消息队列 / UI apply 定时器。不含任何 screen_robot 引用，鱼缸页可安全调用。
+// 消息队列 / UI apply 定时器。不含任何 screen_robot 引用，仅由机器人页调用。
 static void chat_engine_init_once() {
   if (has_initial) return;
   has_initial = true;
@@ -600,6 +583,7 @@ static void chat_engine_init_once() {
       nullptr,
       [](void* button_handle, void* usr_data) {
         printf("boot button pressed\n");
+        if (g_fishtank_active) return;  // 鱼缸页不启用 AI：boot 键不唤醒引擎
         if (g_bg_music_state == BgMusicState::kPlaying) {
           // 后台播歌期间 AI 处于睡眠（麦克风/WS 已关）：Advance 会连 WS 且开输入引擎，
           // 与音乐播放冲突。忽略按键，播完自动唤醒。
@@ -677,21 +661,6 @@ static void chat_host_teardown() {
   g_chat_task_exit = true;
 }
 
-// 进入鱼缸页：确保 AI 引擎/聊天任务就绪。无 WiFi 返回 false（鱼缸照常游，AI 不可用）。
-// 引擎若在之前离页时被挂起，按按钮 Advance 即可唤醒（与机器人页行为一致）。
-bool chat_fishtank_enter(void) {
-  if (WiFi.status() != WL_CONNECTED) return false;
-  g_fishtank_hosting = true;
-  chat_engine_init_once();
-  chat_task_create_once();
-  return true;
-}
-
-// 离开鱼缸页：与机器人页离页相同的回收
-void chat_fishtank_leave(void) {
-  g_fishtank_hosting = false;
-  chat_host_teardown();
-}
 
 // UI 更新只写待应用缓冲/枚举（由 chat_ui_apply_timer_cb 在 LVGL 线程真正应用），
 // 聊天任务内禁止直接调用任何 lv_* 函数
@@ -952,14 +921,6 @@ void chat_loop() {
             engine.SendMcpCallError(mcp_tool_call_event->id, err);
           }
         }
-      } else if ("self.fishtank.feed" == mcp_tool_call_event->name) {
-        // 投喂走 pending 标志：LVGL 定时器里生成鱼食控件（不在聊天线程动 UI）
-        fishtank_request_feed();
-        engine.SendMcpCallResponse(mcp_tool_call_event->id, "鱼食已撒进鱼缸，鱼群正游过去吃");
-      } else if ("self.fishtank.status" == mcp_tool_call_event->name) {
-        char tank_buf[160];
-        fishtank_status_text(tank_buf, sizeof(tank_buf));
-        engine.SendMcpCallResponse(mcp_tool_call_event->id, tank_buf);
       } else if ("self.music_player.play_song" == mcp_tool_call_event->name) {
         const auto name_ptr = mcp_tool_call_event->param<std::string>("name");
         if (name_ptr == nullptr || name_ptr->empty()) {

@@ -7,9 +7,30 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include "esp_heap_caps.h"
+#include <Preferences.h>
 
 static const char *basePath = "S:/photo";
 static lv_timer_t *carousel_timer = NULL;
+
+// ---------------- 退出时记住图片索引（NVS，掉电不丢） ----------------
+// 与音乐页独立的命名空间，避免 key 冲突；singleton 的 current_img 在
+// photo_win_loaded(UNLOAD) 里会被 release_file_list() 归零，故必须落到 NVS。
+static const char *kPhotoNvsNs = "photo_album";
+static const char *kPhotoNvsKey = "last_idx";
+static void save_last_photo_index(uint8_t idx) {
+    Preferences prefs;
+    if (!prefs.begin(kPhotoNvsNs, false)) return;
+    prefs.putUInt(kPhotoNvsKey, (uint32_t)idx);
+    prefs.end();
+}
+static uint8_t load_last_photo_index() {
+    Preferences prefs;
+    if (!prefs.begin(kPhotoNvsNs, true)) return 0;
+    uint32_t idx = prefs.getUInt(kPhotoNvsKey, 0);
+    prefs.end();
+    if (idx > UINT8_MAX) idx = 0;
+    return (uint8_t)idx;
+}
 
 // 只校验 SOI+APPn 标志（FF D8 FF）：原来的 FF D8 FF E0 00 10 "JFIF" 太严，
 // 网上大量 Exif（FF D8 FF E1）图片会被误判为非法而丢弃。
@@ -45,11 +66,9 @@ static bool photo_path_sink(void *ctx, const char *name) {
     return static_cast<MusicPathList *>(ctx)->push(name);
 }
 void Photo_album::scan_image(){
-    // 图库存在（PSRAM 池，占用极小）就不重扫，省去重复读 SD 卡遍历目录
     if (image_files.empty()) {
         board.scanDirEach(basePath, photo_path_sink, &image_files, IMG_TYPE);
     }
-    show_image();
 }
 
 // 随机挑选一张本地图片：返回完整显示路径（成员缓冲 lv_img_path，单例常驻，
@@ -77,9 +96,18 @@ void photo_win_loaded(SCREEN_LOAD_STAUS status){
             lv_obj_add_event_cb(guider_ui.screen_photo_view, Photo_album::online_img_click, LV_EVENT_LONG_PRESSED,&photo_album);
         }
         photo_album.scan_image();
+        const int total = photo_album.getImageFilesSize();
+        if (total > 0) {
+            uint8_t saved = load_last_photo_index();
+            if (saved >= (uint8_t)total) saved = 0;
+            photo_album.setCurrentImg(saved);
+            photo_album.show_image();
+        }
         lv_obj_clear_state(guider_ui.screen_photo_btn_web, LV_STATE_CHECKED);
         lv_obj_clear_state(guider_ui.screen_photo_btn_loop, LV_STATE_CHECKED);
     }else{
+        // 只在本地图模式记住索引：网络图模式下 current_img 不指向本地图库
+        if (photo_album.playLocal) save_last_photo_index(photo_album.getCurrentImg());
         photo_album.playLocal = true;
         photo_album.release_file_list();
         if(carousel_timer != NULL)

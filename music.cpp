@@ -18,6 +18,7 @@
 #include <Adafruit_NeoPixel.h>
 #include <atomic>
 #include "esp_heap_caps.h"
+#include <Preferences.h>
 
 void check_list_item(uint16_t idx, bool check);
 #define LIST_VISIBLE_ITEMS 30 
@@ -38,6 +39,25 @@ static bool list_cb_registered = false;
 static uint32_t      g_last_curr_sec = 0;     // 定时器最近一次读到的播放位置（歌词整页切换用）
 static uint32_t      g_shown_sec = UINT32_MAX; // 上次已刷新到界面的秒数（去重，避免 50ms 级重排）
 static const char *basePath = "S:/music";
+
+// ---------------- 退出时记住播放索引（NVS，掉电不丢） ----------------
+// 只存一个索引值；曲库顺序由 SD 卡目录扫描决定，重启后顺序稳定即可对上。
+static const char *kMusicNvsNs = "music_player";
+static const char *kMusicNvsKey = "last_idx";
+static void save_last_music_index(uint16_t idx) {
+    Preferences prefs;
+    if (!prefs.begin(kMusicNvsNs, false)) return;
+    prefs.putUInt(kMusicNvsKey, (uint32_t)idx);
+    prefs.end();
+}
+static uint16_t load_last_music_index() {
+    Preferences prefs;
+    if (!prefs.begin(kMusicNvsNs, true)) return 0;
+    uint32_t idx = prefs.getUInt(kMusicNvsKey, 0);
+    prefs.end();
+    if (idx > UINT16_MAX) idx = 0;
+    return (uint16_t)idx;
+}
 
 // ---------------- ID3 标签（歌词 / 专辑封面） ----------------
 // 标签解析（id3_parser）与封面 JPEG 解码全部收敛到 music_tag.h/.cpp 的 MusicTag 对象，
@@ -280,6 +300,7 @@ Music_player::Music_player():playEnable(false),playSequence(false),list_start_in
 static Adafruit_NeoPixel g_rgb(RGB_LED_COUNT, RGB_LED_PIN, NEO_GRBW + NEO_KHZ800);
 static bool g_rgb_inited = false;
 static uint8_t  g_rgb_shown_count = 0xFF;     // 当前点亮的灯珠数（0xFF = 尚未绘制）
+static uint8_t  g_rgb_shown_level = 0xFF;     // 上次绘制的响度（0xFF = 尚未绘制）
 
 static void rgb_led_init(void) {
     if (g_rgb_inited) return;
@@ -296,8 +317,11 @@ static void rgb_led_init(void) {
 static void rgb_led_show(uint8_t level) {
     if (!g_rgb_inited) return;
     if (level < RGB_LED_MIN_LVL) level = 0;
+    // 去重必须看 level 而不是 lit：颜色随 level 连续变化（绿→黄→红），
+    // 若只在点亮颗数变化时才刷新，level 变动但 lit 相同会被吞掉，灯就"定住不跳"。
+    if (level == g_rgb_shown_level) return;
+    g_rgb_shown_level = level;
     const uint8_t lit = (uint16_t)level * RGB_LED_COUNT / 255;
-    if (lit == g_rgb_shown_count) return;   // 没有变化就不动 RMT
     g_rgb_shown_count = lit;
 
     if (lit == 0) {
@@ -328,6 +352,7 @@ static void rgb_led_show(uint8_t level) {
 static void rgb_led_off(void) {
     if (!g_rgb_inited || g_rgb_shown_count == 0) return;
     g_rgb_shown_count = 0;
+    g_rgb_shown_level = 0xFF;   // 允许下次进页首个响度即使相同也能刷新
     g_rgb.clear();
     g_rgb.show();
 }
@@ -712,9 +737,22 @@ void Music_player::music_loop(SCREEN_LOAD_STAUS playerLoadStatus){
         lv_obj_add_flag(page_head.time_label,LV_OBJ_FLAG_HIDDEN);
         if (music_audio.is_active()) return;   // 重入保护：重复 LOADED 会重复创建解码任务
         musicTag.unload();              // 进页面先清掉上一轮残留的标签（下次 load 时才分配）
-        list_start_index = 0;           // 列表回到首页，避免与上次退出时的滑动位置错位
         list_is_touching = false;
         scan_songs();
+        // 从上次退出时记住的索引续播：曲库非空且索引有效才采用。
+        // play_music() 里有越界归零兜底，这里额外夹一下让列表窗口也落在合法范围。
+        if (!music_files.empty()) {
+            uint16_t saved = load_last_music_index();
+            if (saved >= music_files.size()) saved = 0;
+            current_music = saved;
+            const int total = (int)music_files.size();
+            int start = (int)saved;
+            if (start > total - LIST_VISIBLE_ITEMS) start = total - LIST_VISIBLE_ITEMS;
+            if (start < 0) start = 0;
+            list_start_index = start;   // 列表窗口定位到续播曲目，高亮项可见
+        } else {
+            list_start_index = 0;
+        }
         // 事件回调只注册一次：重复注册会让 handler 被重复调用并永久多占一份内存
         if (!list_cb_registered) {
             lv_obj_add_event_cb(guider_ui.screen_music_list_music, music_list_swipe_event_handler, LV_EVENT_ALL, NULL);
@@ -738,6 +776,7 @@ void Music_player::music_loop(SCREEN_LOAD_STAUS playerLoadStatus){
     }else{
         lv_obj_clear_flag(page_head.time_label,LV_OBJ_FLAG_HIDDEN);
         playEnable = false;
+        save_last_music_index(current_music);   // 记住退出时播放到哪首，下次进页从该索引续播
         // 1) 先停掉 LVGL 定时器（内部会访问 audio->），避免后续销毁过程中再被触发
         if (music_timer != NULL) {
             lv_timer_del(music_timer);

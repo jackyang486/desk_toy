@@ -18,7 +18,8 @@
 // 生物朝左版本运行时镜像到 PSRAM；运行时轮播帧：摆尾/扇翼/划鳍/伞体脉动/水草摆动。
 // 气泡/鱼食/主屏图标仍为运行时程序化生成。
 // 行为：按物种分化 —— 小丑鱼成群抢食、魔鬼鱼慢速大弧线滑翔、
-// 海龟贴底慢爬、水母上下脉动漂浮（不进食）；AI 通过 MCP 投喂/查状态。
+// 海龟贴底慢爬、水母上下脉动漂浮（不进食）；点击屏幕手动投喂。
+// 本页不启用小智 AI，也不向 AI 暴露鱼缸工具；投喂只由点击屏幕触发。
 
 namespace {
 
@@ -29,7 +30,6 @@ constexpr int kBubbleCount = 5;
 constexpr int kFoodMax = 6;
 constexpr int kTickMs = 66;                  // ~15fps
 constexpr int kSpFrameCount = 10;            // 每物种 10 帧游动动画（离线形变生成）
-constexpr float kHungryLevel = 60.0f;        // "很饿"阈值
 constexpr float kMidLevel = 25.0f;           // "有点饿"阈值
 constexpr uint32_t kFeedFrenzyMs = 8000;     // 撒食后的群体兴奋期：无视饥饿直接冲刺
 
@@ -192,7 +192,7 @@ void draw_icon(RtImg &img) {
 }
 
 void ensure_assets() {
-    if (s_assets_ready) return;
+   
     struct Src { const uint32_t *frames[kSpFrameCount]; int w, h; uint32_t frame_ms; } src[kSpCount] = {
         {{kSpriteClownfish_f0, kSpriteClownfish_f1, kSpriteClownfish_f2, kSpriteClownfish_f3,
           kSpriteClownfish_f4, kSpriteClownfish_f5, kSpriteClownfish_f6, kSpriteClownfish_f7,
@@ -255,7 +255,6 @@ void ensure_assets() {
     draw_bubble(s_bubble_img);
     draw_food(s_food_img);
     draw_icon(s_icon_img);
-    s_assets_ready = true;
 }
 
 // ---- 状态 ----
@@ -287,13 +286,10 @@ Bubble s_bubbles[kBubbleCount];
 lv_obj_t *s_fish_obj[kFishCount];
 lv_obj_t *s_bubble_obj[kBubbleCount];
 lv_timer_t *s_timer = nullptr;
-bool s_state_init = false;
-volatile bool s_pending_feed = false;   // AI 投喂请求（MCP 线程置位，LVGL 线程消费）
-portMUX_TYPE s_state_mux = portMUX_INITIALIZER_UNLOCKED;
 uint32_t s_last_tick_ms = 0;
 
 void init_state() {
-    if (s_state_init) return;
+
     for (int i = 0; i < kFishCount; ++i) {
         Creature &c = s_fish[i];
         c.species = kSpeciesOf[i];
@@ -333,7 +329,7 @@ void init_state() {
         b.speed = 14.0f + random(0, 90) / 10.0f;
         b.phase = random(0, 628);
     }
-    s_state_init = true;
+
 }
 
 lv_obj_t *make_food_obj(lv_obj_t *parent, const Food &food) {
@@ -351,6 +347,11 @@ void spawn_food(float x, float y) {
         s_foods[i].y = y;
         s_foods[i].alive = true;
         s_foods[i].obj = make_food_obj(guider_ui.screen_fishtank, s_foods[i]);
+        // 开饭：会追食的鱼进入 8s 兴奋期，不等饿透就冲过来抢
+        const uint32_t until = millis() + kFeedFrenzyMs;
+        for (int k = 0; k < kFishCount; ++k) {
+            if (kBhv[s_fish[k].species].chases_food) s_fish[k].excite_ms = until;
+        }
         return;
     }
 }
@@ -388,18 +389,6 @@ void tick_cb(lv_timer_t *timer) {
     float dt = (now_ms - s_last_tick_ms) / 1000.0f;
     if (dt <= 0.0f || dt > 0.5f) dt = 0.066f;
     s_last_tick_ms = now_ms;
-
-    // AI 投喂请求：撒在水面下随机位置
-    if (s_pending_feed) {
-        s_pending_feed = false;
-        spawn_food(kTankX0 + 24 + random(0, kTankX1 - kTankX0 - 48), kTankY0 + 2);
-        // 开饭：会追食的鱼进入 8s 兴奋期——不等饿透，撒食瞬间就冲过来抢
-        for (int i = 0; i < kFishCount; ++i) {
-            if (kBhv[s_fish[i].species].chases_food) {
-                s_fish[i].excite_ms = now_ms + kFeedFrenzyMs;
-            }
-        }
-    }
 
     // 鱼食下沉，落到沙底即消失
     for (int i = 0; i < kFoodMax; ++i) {
@@ -580,10 +569,18 @@ void tick_cb(lv_timer_t *timer) {
 
 // ================= 对外接口 =================
 
-// 页面构建（由框架在切入页面时调用，C 链接）
+// 一次性资源准备（Flash 描述符 / PSRAM 镜像 / 程序化图形）+ 初始状态
 void fish_tank_init() {
+    if (s_assets_ready) return;
     ensure_assets();
     init_state();
+    s_assets_ready = true;
+}
+
+// 每次进入鱼缸页都重建 LVGL 对象：离页时 screen 上的对象随页面销毁、
+// 指针被清空，若只在首次创建，二次进页就只剩背景（鱼/水草/气泡全丢）。
+// 这里不碰 s_assets_ready 与 s_fish[] 状态，切页后鱼的位置/饥饿保持不变。
+void create_fishtank_objs() {
     // 水草三丛（共用一组 10 帧摆动精灵，起始帧错开）
     const int plant_pos[3][2] = {{6, 242}, {196, 246}, {98, 252}};
     for (int i = 0; i < 3; ++i) {
@@ -609,7 +606,7 @@ void fish_tank_init() {
         lv_obj_set_pos(s_bubble_obj[i], (int)s_bubbles[i].x, (int)s_bubbles[i].y);
     }
 
-    // AI 已撒但还没被吃完的鱼食重新挂上屏（切页不丢）
+    // 已撒但还没被吃完的鱼食重新挂上屏（切页不丢）
     for (int i = 0; i < kFoodMax; ++i) {
         if (s_foods[i].alive) {
             s_foods[i].obj = make_food_obj(guider_ui.screen_fishtank, s_foods[i]);
@@ -619,24 +616,16 @@ void fish_tank_init() {
 
 void fishtank_screen_load(SCREEN_LOAD_STAUS loadStatus) {
     if (loadStatus == LOADED) {
-       if(!s_assets_ready){
-            fish_tank_init();
-        }
+        fish_tank_init();          // 仅首次：资源与状态
+        create_fishtank_objs();    // 每次进页：重建屏幕对象
         s_last_tick_ms = millis();
         if (s_timer == nullptr) s_timer = lv_timer_create(tick_cb, kTickMs, nullptr);
-        // 鱼缸页作为 AI 会话宿主：复用机器人页的引擎初始化（MCP 喂食/查状态
-        // 在本页对话中实时生效，按 boot 键说话）。无 WiFi 只影响 AI，鱼照常游。
-        if (!chat_fishtank_enter()) {
-            show_toast(lv_scr_act(), "WIFI未连接! AI不可用");
-        }
     } else {
-        // 离页先回收 AI 宿主资源（挂起引擎/释放摄像头/聊天任务自删），
-        // 再停游动定时器、解绑控件指针（对象随后随 screen 一起销毁）
-        chat_fishtank_leave();
         if (s_timer != nullptr) {
             lv_timer_delete(s_timer);
             s_timer = nullptr;
         }
+        for (int i = 0; i < 3; ++i) s_plant_obj[i] = nullptr;
         for (int i = 0; i < kFishCount; ++i) s_fish_obj[i] = nullptr;
         for (int i = 0; i < kBubbleCount; ++i) s_bubble_obj[i] = nullptr;
         for (int i = 0; i < kFoodMax; ++i) s_foods[i].obj = nullptr;
@@ -652,27 +641,3 @@ void fishtank_on_tap(int x, int y) {
     spawn_food((float)x, (float)y);
 }
 
-// AI 投喂（任意线程）
-void fishtank_request_feed(void) {
-    s_pending_feed = true;
-}
-
-// AI 查状态（任意线程）：一句话快照（水母不进食，不计入饥饿统计）
-void fishtank_status_text(char *buf, int buf_len) {
-    float hunger[kFishCount];
-    portENTER_CRITICAL(&s_state_mux);
-    for (int i = 0; i < kFishCount; ++i) hunger[i] = s_fish[i].hunger;
-    portEXIT_CRITICAL(&s_state_mux);
-
-    int fed = 0, mid = 0, hungry = 0;
-    for (int i = 0; i < kFishCount; ++i) {
-        if (!kBhv[s_fish[i].species].chases_food) continue;   // 魔鬼鱼/水母不进食
-        if (hunger[i] >= kHungryLevel) ++hungry;
-        else if (hunger[i] >= kMidLevel) ++mid;
-        else ++fed;
-    }
-    snprintf(buf, buf_len,
-             "鱼缸里有3条小丑鱼、1条魔鬼鱼、1只海龟、2只水母；"
-             "会吃食的小丑鱼和海龟里，吃得饱饱的%d只，有点饿的%d只，很饿的%d只。",
-             fed, mid, hungry);
-}

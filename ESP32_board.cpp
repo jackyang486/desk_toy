@@ -162,6 +162,7 @@ void Board::board_init(){
   
   wifi_scanning_ = false;
   wifi_scan_mutex_ = xSemaphoreCreateMutex();
+  mp3_mutex_ = xSemaphoreCreateMutex();
   pinMode(AP_ENABLE, OUTPUT);
   digitalWrite(AP_ENABLE, LOW);  
   i2c_driver_init(kI2cSda, kI2cScl);
@@ -171,11 +172,13 @@ void Board::board_init(){
 }
 
 void  Board::playMp3(const uint8_t* data, size_t size) {
-  // 通知音（开机/WiFi连上/低电量/调音量）与音乐共用同一个 ES8311 codec：
-  // playMp3 内部的 OpenOutput(16000)→CloseOutput() 会把正以 44.1k 播放的歌的
-  // 输出时钟切成 16k 单声道（歌变调发闷），且两个任务并发 esp_codec_dev_write
-  // 互相穿插 → 歌"断断续续"。音乐解码任务在跑（音乐页或后台播歌）时一律不播。
+
+  if (mp3_mutex_ == nullptr ||
+      xSemaphoreTake(mp3_mutex_, pdMS_TO_TICKS(5000)) != pdTRUE) {
+    return;
+  }
   if (music_is_active()) {
+    xSemaphoreGive(mp3_mutex_);
     return;
   }
   auto ret = esp_mp3_dec_register();
@@ -239,6 +242,7 @@ void  Board::playMp3(const uint8_t* data, size_t size) {
   g_audio_device_es8311->CloseOutput();
   esp_audio_simple_dec_close(decoder);
   esp_audio_dec_unregister(ESP_AUDIO_TYPE_MP3);
+  xSemaphoreGive(mp3_mutex_);
 }
 
 //获取wifi列表

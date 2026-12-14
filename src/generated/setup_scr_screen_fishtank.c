@@ -62,4 +62,6 @@ void setup_scr_screen_fishtank(lv_ui *ui)
     //Update current screen layout.
     lv_obj_update_layout(ui->screen_fishtank);
 
+    //Init events for screen.
+    events_init_screen_fishtank(ui);
 }
