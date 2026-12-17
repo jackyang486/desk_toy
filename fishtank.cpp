@@ -4,80 +4,179 @@
 #include <cstring>
 
 #include "fishtank.h"
-#include "fishtank_sprites.h"
+#include "aquarium_fish.h"         // 参考项目 18 种鱼 × 8 帧摆尾精灵（本次导入）
+#include "aquarium_classic.h"      // 旧版 4 种经典精灵（小丑鱼/魔鬼鱼/海龟/水母，10 帧）
+#include "aquarium_rocks.h"        // 缸底造景带（礁石+水草+白沙，来自参考 bg3）
 #include "chat_robot.h"
 #include "src/generated/gui_guider.h"
 #include "src/generated/events_init.h"
 #include "src/custom/custom.h"
 
-// ================= 赛博鱼缸 =================
-// 渲染策略：静态背景（水体渐变 + 沙底 + 水草）之上叠 sprite 图，
-// 每帧只 lv_obj_set_pos 移动小块区域，LVGL 局部重绘，15fps 下 CPU 占用极低。
-// 生物精灵与水草：原型图经 tools/fishtank_preview/make_sprites.py 抠背景/
-// 缩放 + 形变出 10 帧动画，编成 ARGB8888 C 数组（Flash，朝右），
-// 生物朝左版本运行时镜像到 PSRAM；运行时轮播帧：摆尾/扇翼/划鳍/伞体脉动/水草摆动。
-// 气泡/鱼食/主屏图标仍为运行时程序化生成。
-// 行为：按物种分化 —— 小丑鱼成群抢食、魔鬼鱼慢速大弧线滑翔、
-// 海龟贴底慢爬、水母上下脉动漂浮（不进食）；点击屏幕手动投喂。
-// 本页不启用小智 AI，也不向 AI 暴露鱼缸工具；投喂只由点击屏幕触发。
+// ================= 社区水族箱（移植自 Aquarium_Espresso 的行为逻辑） =================
+// 渲染仍走 LVGL：静态水体渐变 + 程序化水草/气泡之上叠 lv_image 鱼精灵，
+// 每帧只 lv_obj_set_pos / set_src，15fps 局部重绘。
+//
+// 鱼素材：来自 Aquarium_Espresso-main 的 18 种 RGBA8 写实鱼，离线烘焙成 8 帧
+// 竖直摆尾动画（tools/fishtank_preview/import_aquarium.py 生成 aquarium_fish.h）。
+// 朝右精灵直接引用 Flash，朝左运行时镜像到 PSRAM（单例常驻）。
+//
+// 行为逻辑（移植 sim.cpp 核心，适配 240x320 竖屏）：
+//   - 放养：10 条霓虹灯分 3 群 + 随机 5+3+3+2 只其它物种，开机发牌固定
+//   - 群游：每条群游鱼围绕所属群轨道游动（school orbit），群心缓慢漂移
+//   - 个性：hoverer 悬停+突发冲刺、loafer 贴底/贴玻璃停留、gulper 上浮吞气
+//   - 惊吓：点击水面产生冲击波（tapWater），附近鱼短暂加速逃逸
+//   - 分离：个体间渐近斥力避免叠成一团
+//   - 投喂（本项目保留）：鱼食下沉，饥饿/兴奋期驱动抢食，吃饱归零
+// 本页不启用小智 AI，也不向 AI 暴露鱼缸工具；投喂与惊吓只由点击触发。
 
 namespace {
 
-constexpr int kTankX0 = 6, kTankX1 = 226;    // 生物水平活动范围（精灵左上角坐标）
-constexpr int kTankY0 = 40, kTankY1 = 264;   // 顶栏占 y<30，沙底从 y=286 起
-constexpr int kFishCount = 7;                // 3 小丑鱼 + 魔鬼鱼 + 海龟 + 2 水母
-constexpr int kBubbleCount = 5;
+constexpr int kTankX0 = 8, kTankX1 = 232;    // 鱼活动范围（精灵左上角）
+constexpr int kTankY0 = 40, kTankY1 = 264;   // 顶栏 y<30，沙底从 y=286 起
+constexpr int kFishCount = 30;               // 10 霓虹 + 13 其它 + 7 经典（3 小丑+魔鬼鱼+海龟+2 水母）
+constexpr int kBubbleCount = 6;
 constexpr int kFoodMax = 6;
 constexpr int kTickMs = 66;                  // ~15fps
-constexpr int kSpFrameCount = 10;            // 每物种 10 帧游动动画（离线形变生成）
-constexpr float kMidLevel = 25.0f;           // "有点饿"阈值
-constexpr uint32_t kFeedFrenzyMs = 8000;     // 撒食后的群体兴奋期：无视饥饿直接冲刺
+constexpr int kFrames = 8;                   // 参考项目鱼：8 帧摆尾
+constexpr int kMaxFrames = 10;               // 最大帧数（经典 4 种为 10 帧）
+constexpr uint32_t kFeedFrenzyMs = 8000;     // 撒食后群体兴奋期
+constexpr float kHungryLevel = 25.0f;        // 超过该饥饿度开始主动找食
 
-enum Species { kSpClownfish = 0, kSpManta, kSpTurtle, kSpJellyfish, kSpCount };
+// ---- 物种 ----
+enum Species {
+    SP_NEON = 0, SP_GUPPY1, SP_GUPPY2, SP_GUPPY3, SP_GUPPY4, SP_GUPPY5,
+    SP_BLACK, SP_CORY, SP_SHRIMP, SP_HATCHET, SP_TRANSLUCENT, SP_LOACH,
+    SP_PUFFER, SP_MOLLY, SP_PLATY, SP_PANCHAX, SP_NOTHO, SP_EBI,
+    SP_CLOWN, SP_MANTA, SP_TURTLE, SP_JELLY, SP_COUNT
+};
 
-// 各物种行为参数：巡游/追食/冲刺速度、转向惯性、活动纵深、是否追食
+// 行为参数：巡游速度、转向、帧间隔、活动水层、是否追食、个性
+enum Pers { PERS_NONE = 0, PERS_HOVERER, PERS_LOAFER, PERS_GULPER };
 struct Behavior {
     float cruise, chase, sprint, turn;
+    uint32_t frame_ms;
     float y_min, y_max;
     bool chases_food;
-};
-static const Behavior kBhv[kSpCount] = {
-    {22.0f, 38.0f, 52.0f, 0.12f,   46.0f, 196.0f, true},   // 小丑鱼 34x24：灵活、成群抢食；撒食瞬间冲刺 52
-    {14.0f,  0.0f,  0.0f, 0.035f,  55.0f, 205.0f, false},  // 魔鬼鱼 100x100（等比居中留白 21px，鱼身底 284 不探进沙里）
-    { 9.0f, 15.0f, 20.0f, 0.07f,  192.0f, 240.0f, true},   // 海龟（8px 透明边，前鳍大幅划水）：贴底慢爬
-    { 5.0f,  0.0f,  0.0f, 0.05f,   60.0f, 226.0f, false},  // 水母 26x36：脉动漂浮，不追食
+    uint8_t pers;
 };
 
-// ---- ARGB8888 精灵 ----
-struct RtImg {
-    lv_image_dsc_t dsc;
-    uint32_t *buf;
+// 各物种参数（速度 px/s，水层 y∈[40,264]，来自 rig.cpp 水层比例映射到竖屏）
+// A[] 骨骼摆幅已被烘焙进帧，这里只保留运动层参数。
+static const Behavior kBhv[SP_COUNT] = {
+    /*NEON       */ {20.0f, 30.0f, 44.0f, 0.10f, 90,  120.0f, 205.0f, true,  PERS_HOVERER},
+    /*GUPPY1     */ {15.0f, 24.0f, 34.0f, 0.08f, 105, 55.0f,  150.0f, true,  PERS_GULPER},
+    /*GUPPY2     */ {15.0f, 24.0f, 34.0f, 0.08f, 105, 55.0f,  150.0f, true,  PERS_NONE},
+    /*GUPPY3     */ {15.0f, 24.0f, 34.0f, 0.08f, 105, 55.0f,  150.0f, true,  PERS_LOAFER},
+    /*GUPPY4     */ {15.0f, 24.0f, 34.0f, 0.08f, 105, 55.0f,  150.0f, true,  PERS_NONE},
+    /*GUPPY5     */ {15.0f, 24.0f, 34.0f, 0.08f, 105, 55.0f,  150.0f, true,  PERS_GULPER},
+    /*BLACK      */ {14.0f, 22.0f, 32.0f, 0.06f, 100, 110.0f, 178.0f, true,  PERS_HOVERER},
+    /*CORY       */ {12.0f, 20.0f, 30.0f, 0.07f, 110, 225.0f, 258.0f, true,  PERS_NONE},
+    /*SHRIMP     */ { 9.0f, 14.0f, 26.0f, 0.09f, 120, 228.0f, 260.0f, true,  PERS_LOAFER},
+    /*HATCHET    */ {13.0f, 20.0f, 30.0f, 0.07f, 100, 48.0f,  82.0f,  true,  PERS_NONE},
+    /*TRANSLUCENT*/ {14.0f, 22.0f, 32.0f, 0.05f, 110, 130.0f, 200.0f, true,  PERS_NONE},
+    /*LOACH      */ {13.0f, 20.0f, 30.0f, 0.07f, 105, 225.0f, 258.0f, false, PERS_NONE},
+    /*PUFFER     */ {10.0f, 16.0f, 24.0f, 0.09f, 130, 60.0f,  150.0f, true,  PERS_HOVERER},
+    /*MOLLY      */ {13.0f, 21.0f, 30.0f, 0.07f, 115, 60.0f,  175.0f, true,  PERS_GULPER},
+    /*PLATY      */ {14.0f, 22.0f, 32.0f, 0.08f, 105, 70.0f,  190.0f, true,  PERS_LOAFER},
+    /*PANCHAX    */ {13.0f, 20.0f, 30.0f, 0.08f, 105, 52.0f,  110.0f, true,  PERS_HOVERER},
+    /*NOTHO      */ {14.0f, 22.0f, 32.0f, 0.08f, 105, 130.0f, 200.0f, true,  PERS_NONE},
+    /*EBI        */ { 9.0f, 14.0f, 22.0f, 0.09f, 120, 60.0f,  150.0f, true,  PERS_NONE},
+    /*CLOWN      */ {22.0f, 38.0f, 52.0f, 0.12f, 70,  46.0f, 196.0f, true,  PERS_NONE},
+    /*MANTA      */ {14.0f,  0.0f,  0.0f, 0.035f,130, 55.0f, 205.0f, false, PERS_NONE},
+    /*TURTLE     */ {12.0f,  0.0f,  0.0f, 0.03f, 200, 70.0f, 210.0f, false, PERS_NONE},
+    /*JELLY      */ { 8.0f,  0.0f,  0.0f, 0.05f, 210, 60.0f, 230.0f, false, PERS_NONE},
 };
 
-// 每种生物：10 帧朝右原图（Flash 静态数组）+ 10 帧运行时镜像的朝左图（PSRAM）
-struct SpeciesAsset {
-    lv_image_dsc_t right[kSpFrameCount];
-    RtImg left[kSpFrameCount];
-    int w, h;
-    uint32_t frame_ms;       // 帧间隔（水母帧由脉动相位驱动，不用这个值）
+// 物种 → 帧数组/尺寸/帧数（参考鱼来自 aquarium_fish.h，经典鱼来自旧精灵）
+struct FishAsset { const uint32_t *const *frames; int w, h, nframes; };
+static const uint32_t *const kClownFrames[kMaxFrames] = {
+    kSpriteClownfish_f0, kSpriteClownfish_f1, kSpriteClownfish_f2, kSpriteClownfish_f3,
+    kSpriteClownfish_f4, kSpriteClownfish_f5, kSpriteClownfish_f6, kSpriteClownfish_f7,
+    kSpriteClownfish_f8, kSpriteClownfish_f9};
+static const uint32_t *const kMantaFrames[kMaxFrames] = {
+    kSpriteManta_f0, kSpriteManta_f1, kSpriteManta_f2, kSpriteManta_f3, kSpriteManta_f4,
+    kSpriteManta_f5, kSpriteManta_f6, kSpriteManta_f7, kSpriteManta_f8, kSpriteManta_f9};
+static const uint32_t *const kTurtleFrames[kMaxFrames] = {
+    kSpriteTurtle_f0, kSpriteTurtle_f1, kSpriteTurtle_f2, kSpriteTurtle_f3, kSpriteTurtle_f4,
+    kSpriteTurtle_f5, kSpriteTurtle_f6, kSpriteTurtle_f7, kSpriteTurtle_f8, kSpriteTurtle_f9};
+static const uint32_t *const kJellyFrames[kMaxFrames] = {
+    kSpriteJellyfish_f0, kSpriteJellyfish_f1, kSpriteJellyfish_f2, kSpriteJellyfish_f3,
+    kSpriteJellyfish_f4, kSpriteJellyfish_f5, kSpriteJellyfish_f6, kSpriteJellyfish_f7,
+    kSpriteJellyfish_f8, kSpriteJellyfish_f9};
+static const FishAsset s_asset[SP_COUNT] = {
+    {Neon_frames,        12, 5,  8}, {Guppy1_frames,      24, 13, 8},
+    {Guppy2_frames,      24, 12, 8}, {Guppy3_frames,      24, 12, 8},
+    {Guppy4_frames,      24, 10, 8}, {Guppy5_frames,      24, 13, 8},
+    {Black_frames,       24, 14, 8}, {Cory_frames,        24, 14, 8},
+    {Shrimp_frames,      24, 8,  8}, {Hatchet_frames,      24, 11, 8},
+    {Translucent_frames, 32, 12, 8}, {Loach_frames,       28, 12, 8},
+    {Puffer_frames,      24, 9,  8}, {Molly_frames,       32, 18, 8},
+    {Platy_frames,       24, 13, 8}, {Panchax_frames,     32, 10, 8},
+    {Notho_frames,       24, 11, 8}, {EbiFry_frames,      24, 9,  8},
+    {kClownFrames,  kSpriteClownfishW,  kSpriteClownfishH,  10},
+    {kMantaFrames,  kSpriteMantaW,      kSpriteMantaH,      10},
+    {kTurtleFrames, kSpriteTurtleW,     kSpriteTurtleH,     10},
+    {kJellyFrames,  kSpriteJellyfishW,  kSpriteJellyfishH,  10},
 };
-SpeciesAsset s_species[kSpCount];
-RtImg s_bubble_img;
-RtImg s_food_img;
-lv_image_dsc_t s_plant_dsc[kSpFrameCount];   // 水草 10 帧（Flash 静态，无需镜像）
-lv_obj_t *s_plant_obj[3] = {nullptr, nullptr, nullptr};
-int s_plant_frame[3] = {0, 3, 6};            // 三丛起始帧错开，摆动不同步
-uint32_t s_plant_last_ms = 0;
-RtImg s_icon_img;            // 主屏 50×50 入口图标（程序化小鱼 + 气泡）
+
+// 运行时镜像帧（朝左），PSRAM 常驻
+struct RtImg { lv_image_dsc_t dsc; uint32_t *buf; };
+// 描述符数组也从内部 SRAM 挪到 PSRAM（保留 s_left[sp][f] 二维语法）。
+RtImg (*s_left)[kMaxFrames] = nullptr;
+
+// 缸底造景带（礁石+水草+白沙，参考 bg3，顶部渐隐）
+lv_image_dsc_t s_rocks_dsc;
+lv_obj_t *s_rocks_obj = nullptr;
+
+// 气泡/鱼食（程序化）
+RtImg s_bubble_img, s_food_img;
+
+// ---- 状态 ----
+struct Creature {
+    int species;
+    float x, y, vx, vy;
+    float heading;             // 朝向角 rad（0 朝右，PI 朝左）
+    float tx, ty;              // 巡游目标
+    uint32_t next_turn_ms;
+    uint32_t excite_ms;        // 撒食兴奋期截止
+    uint32_t scare_ms;         // 惊吓逃逸截止
+    float hunger;
+    float phase;               // 悬停/脉动相位
+    int frame;
+    uint32_t last_frame_ms;
+    int school;                // 群 id（0..2），-1 独行
+    float orbit_phase;         // 群轨道相位
+    float orbit_r;             // 群轨道半径
+    float dart_in;             // 突发冲刺倒计时
+    uint32_t dart_ms;          // 正在冲刺的截止时刻
+    int facing;                // 0 右 1 左
+};
+struct Food { float x, y; bool alive; lv_obj_t *obj; };
+struct Bubble { float x, base_x, y, speed, phase; };
+
+// 鱼群行为状态同样放入 PSRAM（30 条 ≈2.4KB，进入页面时分配一次）。
+Creature *s_fish = nullptr;
+Food s_foods[kFoodMax];
+Bubble s_bubbles[kBubbleCount];
+lv_obj_t *s_fish_obj[kFishCount];
+lv_image_dsc_t s_right_dsc[kFishCount];   // 每条鱼独立描述符（朝右帧在 Flash）
+lv_obj_t *s_bubble_obj[kBubbleCount];
+lv_timer_t *s_timer = nullptr;
+uint32_t s_last_tick_ms = 0;
+// 三个群的心（缓慢漂移）
+float s_school_x[3] = {70.0f, 130.0f, 190.0f};
+float s_school_y[3] = {150.0f, 175.0f, 140.0f};
+float s_school_tx[3], s_school_ty[3];
+uint32_t s_school_next_ms = 0;
+
 bool s_assets_ready = false;
 
+// ---- 图像工具 ----
 uint32_t argb(uint32_t rgb, uint8_t a, float shade = 1.0f) {
     int r = (int)(((rgb >> 16) & 0xFF) * shade);
     int g = (int)(((rgb >> 8) & 0xFF) * shade);
     int b = (int)((rgb & 0xFF) * shade);
-    if (r > 255) r = 255;
-    if (g > 255) g = 255;
-    if (b > 255) b = 255;
+    r = r > 255 ? 255 : r; g = g > 255 ? 255 : g; b = b > 255 ? 255 : b;
     return ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
 }
 
@@ -100,59 +199,17 @@ inline void put(uint32_t *buf, int w, int h, int x, int y, uint32_t c) {
     buf[y * w + x] = c;
 }
 
-// 画一条朝右的小鱼（椭圆身 + 三角尾 + 背鳍 + 眼），仅用于主屏入口图标
-void paint_fish(uint32_t *buf, int bw, int bh,
-                float cx, float cy, float rx, float ry, uint32_t body_rgb) {
-    for (int y = 0; y < bh; ++y) {
-        for (int x = 0; x < bw; ++x) {
-            const float nx = (x - cx) / rx, ny = (y - cy) / ry;
-            const float d = nx * nx + ny * ny;
-            if (d <= 1.0f) {
-                float shade = 1.0f - 0.18f * ny;               // 上亮下暗
-                if (d > 0.80f) shade *= 0.85f;                 // 边缘压暗出轮廓
-                put(buf, bw, bh, x, y, argb(body_rgb, 255, shade));
-            }
-        }
-    }
-    // 尾巴（身体左缘向左展开的三角）
-    const float bx = cx - rx;
-    const int tail_len = (int)(rx * 0.85f);
-    for (int i = 0; i < tail_len; ++i) {
-        const float t = (float)i / tail_len;
-        const int half = (int)(ry * 0.85f * (1.0f - 0.7f * t)) + 1;
-        const uint32_t c = argb(body_rgb, 255, 0.78f - 0.10f * t);
-        for (int y = (int)cy - half; y <= (int)cy + half; ++y) {
-            put(buf, bw, bh, (int)bx - 1 - i, y, c);
-        }
-    }
-    // 背鳍（顶部小三角）
-    const int fin_top = (int)(cy - ry);
-    for (int i = 0; i < 3; ++i) {
-        const uint32_t c = argb(body_rgb, 255, 0.80f);
-        put(buf, bw, bh, (int)cx - i, fin_top - 1 - i, c);
-        put(buf, bw, bh, (int)cx - i - 1, fin_top - 1 - i, c);
-    }
-    // 眼睛（2×2 黑 + 左上 1px 高光）
-    const int ex = (int)(cx + rx * 0.55f), ey = (int)(cy - ry * 0.30f);
-    put(buf, bw, bh, ex, ey, 0xFF101418);
-    put(buf, bw, bh, ex + 1, ey, 0xFF101418);
-    put(buf, bw, bh, ex, ey + 1, 0xFF101418);
-    put(buf, bw, bh, ex + 1, ey + 1, 0xFF101418);
-    put(buf, bw, bh, ex, ey, 0xFFF8FAFF);
-}
-
 void draw_bubble(RtImg &img) {
-    const int s = 9;
+    const int s = 10;
     if (!make_img(img, s, s)) return;
-    const float c = 4.0f;
     for (int y = 0; y < s; ++y) {
         for (int x = 0; x < s; ++x) {
-            const float dx = x - c, dy = y - c;
+            const float dx = x - 4.5f, dy = y - 4.5f;
             const float d = sqrtf(dx * dx + dy * dy);
-            if (d <= 3.8f) {
-                if (x == 2 && y == 2)      img.buf[y * s + x] = argb(0xFFFFFF, 255);
-                else if (d > 2.4f)         img.buf[y * s + x] = argb(0xDFF6FF, 190);
-                else                       img.buf[y * s + x] = argb(0xDFF6FF, 70);
+            if (d < 4.3f && d > 2.6f) {
+                img.buf[y * s + x] = argb(0xBFEFFF, (uint8_t)(200 - d * 18), 1.0f);
+            } else if (x == 3 && y == 3) {
+                img.buf[y * s + x] = argb(0xFFFFFF, 220);
             }
         }
     }
@@ -173,163 +230,158 @@ void draw_food(RtImg &img) {
     }
 }
 
-void draw_icon(RtImg &img) {
-    if (!make_img(img, 50, 50)) return;
-    paint_fish(img.buf, 50, 50, 27.0f, 28.0f, 13.5f, 9.0f, 0xFF8C42);
-    // 右上角三颗渐小气泡，提示"这是鱼缸"
-    const int bx[3] = {38, 44, 41};
-    const int by[3] = {8, 15, 4};
-    const int br[3] = {3, 2, 2};
-    for (int k = 0; k < 3; ++k) {
-        for (int y = -br[k]; y <= br[k]; ++y) {
-            for (int x = -br[k]; x <= br[k]; ++x) {
-                if (x * x + y * y <= br[k] * br[k]) {
-                    put(img.buf, 50, 50, bx[k] + x, by[k] + y, argb(0xBFEFFF, 230));
-                }
-            }
-        }
-    }
-}
-
 void ensure_assets() {
-   
-    struct Src { const uint32_t *frames[kSpFrameCount]; int w, h; uint32_t frame_ms; } src[kSpCount] = {
-        {{kSpriteClownfish_f0, kSpriteClownfish_f1, kSpriteClownfish_f2, kSpriteClownfish_f3,
-          kSpriteClownfish_f4, kSpriteClownfish_f5, kSpriteClownfish_f6, kSpriteClownfish_f7,
-          kSpriteClownfish_f8, kSpriteClownfish_f9},
-         kSpriteClownfishW, kSpriteClownfishH, 70},    // 摆尾 0.7s 一周期
-        {{kSpriteManta_f0, kSpriteManta_f1, kSpriteManta_f2, kSpriteManta_f3, kSpriteManta_f4,
-          kSpriteManta_f5, kSpriteManta_f6, kSpriteManta_f7, kSpriteManta_f8, kSpriteManta_f9},
-         kSpriteMantaW, kSpriteMantaH, 130},           // 双翼张合 1.3s 一周期（参考视频：缓缓大扇）
-        {{kSpriteTurtle_f0, kSpriteTurtle_f1, kSpriteTurtle_f2, kSpriteTurtle_f3, kSpriteTurtle_f4,
-          kSpriteTurtle_f5, kSpriteTurtle_f6, kSpriteTurtle_f7, kSpriteTurtle_f8, kSpriteTurtle_f9},
-         kSpriteTurtleW, kSpriteTurtleH, 200},         // 前鳍划水 2.0s 一周期（参考视频：缓缓划动）
-        {{kSpriteJellyfish_f0, kSpriteJellyfish_f1, kSpriteJellyfish_f2, kSpriteJellyfish_f3,
-          kSpriteJellyfish_f4, kSpriteJellyfish_f5, kSpriteJellyfish_f6, kSpriteJellyfish_f7,
-          kSpriteJellyfish_f8, kSpriteJellyfish_f9},
-         kSpriteJellyfishW, kSpriteJellyfishH, 0},     // 帧与脉动相位同步
-    };
-    for (int sp = 0; sp < kSpCount; ++sp) {
-        SpeciesAsset &a = s_species[sp];
-        a.w = src[sp].w;
-        a.h = src[sp].h;
-        a.frame_ms = src[sp].frame_ms;
-        for (int f = 0; f < kSpFrameCount; ++f) {
-            // 朝右：直接引用 Flash 里的静态帧数组，零 PSRAM 占用
-            lv_image_dsc_t &r = a.right[f];
-            memset(&r, 0, sizeof(r));
-            r.header.magic = LV_IMAGE_HEADER_MAGIC;
-            r.header.cf = LV_COLOR_FORMAT_ARGB8888;
-            r.header.w = (uint32_t)a.w;
-            r.header.h = (uint32_t)a.h;
-            r.header.stride = (uint32_t)(a.w * 4);
-            r.data_size = (uint32_t)a.w * a.h * 4;
-            r.data = (const uint8_t *)src[sp].frames[f];
-            // 朝左：每帧运行时水平镜像（水母左右对称，仍用同一套）
-            if (make_img(a.left[f], a.w, a.h)) {
-                for (int y = 0; y < a.h; ++y) {
-                    for (int x = 0; x < a.w; ++x) {
-                        a.left[f].buf[y * a.w + x] =
-                            src[sp].frames[f][y * a.w + (a.w - 1 - x)];
-                    }
+    // 把常驻数组从内部 SRAM 迁到 PSRAM（PSRAM 不足时退回内部堆，保证功能）
+    if (s_left == nullptr) {
+        s_left = (RtImg(*)[kMaxFrames])heap_caps_calloc(
+            SP_COUNT * kMaxFrames, sizeof(RtImg), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_left == nullptr)
+            s_left = (RtImg(*)[kMaxFrames])calloc(SP_COUNT * kMaxFrames, sizeof(RtImg));
+    }
+    if (s_fish == nullptr) {
+        s_fish = (Creature *)heap_caps_calloc(
+            kFishCount, sizeof(Creature), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_fish == nullptr)
+            s_fish = (Creature *)calloc(kFishCount, sizeof(Creature));
+    }
+    // 鱼：朝右直接引用 Flash 帧；朝左运行时镜像到 PSRAM
+    for (int sp = 0; sp < SP_COUNT; ++sp) {
+        const FishAsset &a = s_asset[sp];
+        for (int f = 0; f < a.nframes; ++f) {
+            if (!make_img(s_left[sp][f], a.w, a.h)) continue;
+            const uint32_t *src = a.frames[f];
+            for (int y = 0; y < a.h; ++y) {
+                for (int x = 0; x < a.w; ++x) {
+                    s_left[sp][f].buf[y * a.w + x] = src[y * a.w + (a.w - 1 - x)];
                 }
             }
         }
     }
-    // 水草 10 帧精灵：Flash 静态数组直接引用，与鱼一样零运行时生成
-    static const uint32_t *const plant_src[kSpFrameCount] = {
-        kSpritePlant_f0, kSpritePlant_f1, kSpritePlant_f2, kSpritePlant_f3,
-        kSpritePlant_f4, kSpritePlant_f5, kSpritePlant_f6, kSpritePlant_f7,
-        kSpritePlant_f8, kSpritePlant_f9};
-    for (int f = 0; f < kSpFrameCount; ++f) {
-        lv_image_dsc_t &d = s_plant_dsc[f];
-        memset(&d, 0, sizeof(d));
-        d.header.magic = LV_IMAGE_HEADER_MAGIC;
-        d.header.cf = LV_COLOR_FORMAT_ARGB8888;
-        d.header.w = kSpritePlantW;
-        d.header.h = kSpritePlantH;
-        d.header.stride = kSpritePlantW * 4;
-        d.data_size = (uint32_t)kSpritePlantW * kSpritePlantH * 4;
-        d.data = (const uint8_t *)plant_src[f];
-    }
+    // 缸底造景带（数据在 Flash，直接引用）
+    memset(&s_rocks_dsc, 0, sizeof(s_rocks_dsc));
+    s_rocks_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    s_rocks_dsc.header.cf = LV_COLOR_FORMAT_ARGB8888;
+    s_rocks_dsc.header.w = AQUARIUM_ROCKS_W;
+    s_rocks_dsc.header.h = AQUARIUM_ROCKS_H_PIX;
+    s_rocks_dsc.header.stride = AQUARIUM_ROCKS_W * 4;
+    s_rocks_dsc.data_size = (uint32_t)AQUARIUM_ROCKS_W * AQUARIUM_ROCKS_H_PIX * 4;
+    s_rocks_dsc.data = (const uint8_t *)aquarium_rocks;
     draw_bubble(s_bubble_img);
     draw_food(s_food_img);
-    draw_icon(s_icon_img);
 }
 
-// ---- 状态 ----
-struct Creature {
-    int species;
-    float x, y, vx, vy;
-    int facing;              // 0 朝右 1 朝左（水母固定 0）
-    float hunger;            // 0~100，越大越饿（不进食的物种恒为 0）
-    uint32_t next_turn_ms;
-    uint32_t excite_ms;      // 喂食兴奋期截止时刻：期间无视饥饿直接冲刺抢食
-    float tx, ty;            // 当前巡游目标点
-    float anchor_y;          // 水母脉动中心
-    float band_lo, band_hi;  // 水母各自的活动层（两只分层不打架）
-    float phase;             // 水母脉动相位
-    int frame;               // 当前动画帧 0..9
-    uint32_t last_frame_ms;  // 上次切帧时间（水母不用）
-};
-struct Food { float x, y; bool alive; lv_obj_t *obj; };
-struct Bubble { float x, base_x, y, speed, phase; };
-
-// 缸内成员：三条小丑鱼成群、一只魔鬼鱼、一只海龟、两只水母（上下分层漂）
-static const int kSpeciesOf[kFishCount] = {
-    kSpClownfish, kSpClownfish, kSpClownfish, kSpManta, kSpTurtle, kSpJellyfish, kSpJellyfish
-};
-
-Creature s_fish[kFishCount];
-Food s_foods[kFoodMax];
-Bubble s_bubbles[kBubbleCount];
-lv_obj_t *s_fish_obj[kFishCount];
-lv_obj_t *s_bubble_obj[kBubbleCount];
-lv_timer_t *s_timer = nullptr;
-uint32_t s_last_tick_ms = 0;
+// ---- 放养（开机发牌，类似 makeSim） ----
+static int rnd_range(int a, int b) { return a + random(0, b - a + 1); }
 
 void init_state() {
+    // 三个群心随机分布，错开深度
+    for (int k = 0; k < 3; ++k) {
+        s_school_x[k] = 55.0f + k * 75.0f + rnd_range(-18, 18);
+        s_school_y[k] = rnd_range(120, 200);
+        s_school_tx[k] = s_school_x[k];
+        s_school_ty[k] = s_school_y[k];
+    }
+    s_school_next_ms = 0;
 
-    for (int i = 0; i < kFishCount; ++i) {
+    // 10 条霓虹灯分 3 群
+    int i = 0;
+    for (int k = 0; k < 10; ++k) {
+        Creature &c = s_fish[i++];
+        const int sid = k % 3;
+        c.species = SP_NEON;
+        c.school = sid;
+        c.x = s_school_x[sid] + rnd_range(-26, 26);
+        c.y = s_school_y[sid] + rnd_range(-18, 18);
+        c.orbit_phase = random(0, 628) / 100.0f;
+        c.orbit_r = rnd_range(10, 30);
+        c.dart_in = rnd_range(1, 8);
+        c.dart_ms = 0;
+        c.frame = random(0, kFrames);
+        // 其余字段统一初始化
+        c.vx = c.vy = 0;
+        c.heading = random(0, 2) == 0 ? 0 : (float)M_PI;
+        c.facing = c.heading < (float)M_PI / 2 || c.heading > 3 * (float)M_PI / 2 ? 0 : 1;
+        c.tx = c.x; c.ty = c.y;
+        c.next_turn_ms = 0;
+        c.excite_ms = c.scare_ms = 0;
+        c.hunger = random(0, 300) / 10.0f;
+        c.phase = random(0, 628) / 100.0f;
+        c.last_frame_ms = millis() - random(0, 300);
+    }
+    // 其它 13 只：从候选物种随机发牌，保证多样
+    const int pool[] = {SP_GUPPY1, SP_GUPPY2, SP_GUPPY3, SP_GUPPY4, SP_GUPPY5,
+                        SP_BLACK, SP_CORY, SP_SHRIMP, SP_HATCHET, SP_TRANSLUCENT,
+                        SP_LOACH, SP_PUFFER, SP_MOLLY, SP_PLATY, SP_PANCHAX, SP_NOTHO};
+    for (int n = 0; n < 13 && i < kFishCount; ++n, ++i) {
         Creature &c = s_fish[i];
-        c.species = kSpeciesOf[i];
+        c.species = pool[random(0, (int)(sizeof(pool) / sizeof(pool[0])))];
         const Behavior &bhv = kBhv[c.species];
-        // 初始位置按序号分段散开，避免一开机全叠在中间
-        c.x = kTankX0 + (i * 28 + random(0, 14)) % (kTankX1 - kTankX0 + 1);
-        c.y = bhv.y_min + random(0, (int)(bhv.y_max - bhv.y_min));
+        c.school = -1;
+        c.x = rnd_range(kTankX0 + 8, kTankX1 - 8);
+        c.y = rnd_range((int)bhv.y_min, (int)bhv.y_max);
         c.vx = random(0, 2) == 0 ? bhv.cruise : -bhv.cruise;
         c.vy = 0;
-        c.facing = (c.species == kSpJellyfish) ? 0 : (c.vx >= 0 ? 0 : 1);  // 水母左右对称，不翻转
-        c.hunger = bhv.chases_food ? random(0, 300) / 10.0f : 0.0f;
+        c.heading = c.vx >= 0 ? 0 : (float)M_PI;
+        c.facing = c.vx >= 0 ? 0 : 1;
+        c.tx = c.x; c.ty = c.y;
         c.next_turn_ms = 0;
-        c.excite_ms = 0;
-        c.tx = c.x;
-        c.ty = c.y;
-        c.anchor_y = c.y;
-        // 两只水母上下分层：第一只在层上半段、第二只在下半段，脉动互不打架
-        if (c.species == kSpJellyfish) {
-            const float half = (bhv.y_max - bhv.y_min) * 0.5f;
-            c.band_lo = (i == kFishCount - 1) ? bhv.y_min + half : bhv.y_min;
-            c.band_hi = (i == kFishCount - 1) ? bhv.y_max : bhv.y_min + half;
-            c.anchor_y = c.band_lo + random(0, (int)(c.band_hi - c.band_lo));
-            c.y = c.anchor_y;
-        } else {
-            c.band_lo = bhv.y_min;
-            c.band_hi = bhv.y_max;
-        }
+        c.excite_ms = c.scare_ms = 0;
+        c.hunger = bhv.chases_food ? random(0, 300) / 10.0f : 0.0f;
         c.phase = random(0, 628) / 100.0f;
-        c.frame = random(0, kSpFrameCount);   // 各条错开起帧，动作不同步更像活物
-        c.last_frame_ms = millis() - random(0, 400);
+        c.orbit_phase = c.orbit_r = 0;
+        c.dart_in = rnd_range(2, 10);
+        c.dart_ms = 0;
+        c.frame = random(0, kFrames);
+        c.last_frame_ms = millis() - random(0, 300);
     }
-    for (int i = 0; i < kBubbleCount; ++i) {
-        Bubble &b = s_bubbles[i];
-        b.base_x = 20 + random(0, 200);
-        b.x = b.base_x;
-        b.y = kTankY0 + random(0, 220);
-        b.speed = 14.0f + random(0, 90) / 10.0f;
-        b.phase = random(0, 628);
+    // 7 只经典鱼回归（旧版成员）：3 小丑成群 + 魔鬼鱼 + 海龟 + 2 水母（上下分层）
+    static const int kClassicSp[7] = {
+        SP_CLOWN, SP_CLOWN, SP_CLOWN, SP_MANTA, SP_TURTLE, SP_JELLY, SP_JELLY};
+    for (int n = 0; n < 7 && i < kFishCount; ++n, ++i) {
+        Creature &c = s_fish[i];
+        c.species = kClassicSp[n];
+        const Behavior &bhv = kBhv[c.species];
+        const FishAsset &a = s_asset[c.species];
+        c.school = -1;
+        if (c.species == SP_CLOWN) {
+            // 小丑鱼成群：围绕头鱼(i=23)的固定偏移，配合避让不会叠一起
+            c.x = 150.0f + (n - 1) * 38.0f + rnd_range(-6, 6);
+            c.y = rnd_range(120, 170);
+        } else if (c.species == SP_MANTA) {
+            c.x = rnd_range(kTankX0, kTankX1 - a.w);   // 100 宽，别超出右边界
+            c.y = rnd_range(55, 165);                   // 底缘不探进沙里
+        } else if (c.species == SP_JELLY) {
+            c.x = rnd_range(kTankX0, kTankX1 - a.w);
+            c.y = (n == 5) ? rnd_range(70, 120) : rnd_range(160, 210);  // 上下分层
+        } else {  // 海龟
+            c.x = rnd_range(kTankX0, kTankX1 - a.w);
+            c.y = rnd_range(80, 180);
+        }
+        c.vx = random(0, 2) == 0 ? bhv.cruise : -bhv.cruise;
+        c.vy = 0;
+        c.heading = c.vx >= 0 ? 0 : (float)M_PI;
+        c.facing = (c.species == SP_JELLY) ? 0 : (c.vx >= 0 ? 0 : 1);  // 水母左右对称，不翻转
+        c.tx = c.x; c.ty = c.y;
+        c.next_turn_ms = 0;
+        c.excite_ms = c.scare_ms = 0;
+        c.hunger = bhv.chases_food ? random(0, 300) / 10.0f : 0.0f;
+        c.phase = random(0, 628) / 100.0f;
+        c.orbit_phase = c.orbit_r = 0;
+        c.dart_in = rnd_range(2, 10);
+        c.dart_ms = 0;
+        c.frame = random(0, a.nframes);
+        c.last_frame_ms = millis() - random(0, 300);
     }
 
+    for (int b = 0; b < kBubbleCount; ++b) {
+        Bubble &bu = s_bubbles[b];
+        bu.base_x = 30 + random(0, 180);
+        bu.x = bu.base_x;
+        bu.y = kTankY0 + random(0, 220);
+        bu.speed = 14.0f + random(0, 90) / 10.0f;
+        bu.phase = random(0, 628);
+    }
+    for (int f = 0; f < kFoodMax; ++f) s_foods[f].alive = false;
 }
 
 lv_obj_t *make_food_obj(lv_obj_t *parent, const Food &food) {
@@ -339,19 +391,14 @@ lv_obj_t *make_food_obj(lv_obj_t *parent, const Food &food) {
     return obj;
 }
 
-// 找空位撒一颗鱼食（LVGL 线程调用；页面未加载时只登记状态，下次进页再挂控件）
 void spawn_food(float x, float y) {
     for (int i = 0; i < kFoodMax; ++i) {
         if (s_foods[i].alive) continue;
-        s_foods[i].x = x;
-        s_foods[i].y = y;
-        s_foods[i].alive = true;
+        s_foods[i].x = x; s_foods[i].y = y; s_foods[i].alive = true;
         s_foods[i].obj = make_food_obj(guider_ui.screen_fishtank, s_foods[i]);
-        // 开饭：会追食的鱼进入 8s 兴奋期，不等饿透就冲过来抢
         const uint32_t until = millis() + kFeedFrenzyMs;
-        for (int k = 0; k < kFishCount; ++k) {
+        for (int k = 0; k < kFishCount; ++k)
             if (kBhv[s_fish[k].species].chases_food) s_fish[k].excite_ms = until;
-        }
         return;
     }
 }
@@ -364,22 +411,38 @@ void remove_food(int idx) {
     }
 }
 
-// 生物间避让：中心距小于两者尺寸和的约 1/3 时，沿连线把重叠个体慢慢推开
-//（渐近推力，不硬弹开；配合队形偏移解决"鱼叠成一团"）
-void apply_separation(Creature &c, const SpeciesAsset &asset, float dt) {
+void apply_separation(Creature &c, const FishAsset &asset, float dt) {
     for (int j = 0; j < kFishCount; ++j) {
         if (&s_fish[j] == &c) continue;
         const Creature &o = s_fish[j];
-        const SpeciesAsset &oa = s_species[o.species];
+        const FishAsset &oa = s_asset[o.species];
         const float dx = (c.x + asset.w * 0.5f) - (o.x + oa.w * 0.5f);
         const float dy = (c.y + asset.h * 0.5f) - (o.y + oa.h * 0.5f);
         const float d = sqrtf(dx * dx + dy * dy) + 0.001f;
-        const float min_d = (asset.w + oa.w) * 0.32f;
+        const float min_d = (asset.w + oa.w) * 0.55f;
         if (d < min_d) {
-            const float push = (min_d - d) * 6.0f * dt;
+            const float push = (min_d - d) * 7.0f * dt;
             c.vx += dx / d * push;
             c.vy += dy / d * push;
         }
+    }
+}
+
+void set_fish_facing(Creature &c, int i) {
+    if (s_fish_obj[i] == nullptr) return;
+    const FishAsset &a = s_asset[c.species];
+    if (c.facing == 0) {
+        lv_image_dsc_t &dsc = s_right_dsc[i];
+        memset(&dsc, 0, sizeof(dsc));
+        dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+        dsc.header.cf = LV_COLOR_FORMAT_ARGB8888;
+        dsc.header.w = a.w; dsc.header.h = a.h;
+        dsc.header.stride = a.w * 4;
+        dsc.data_size = (uint32_t)a.w * a.h * 4;
+        dsc.data = (const uint8_t *)a.frames[c.frame];
+        lv_image_set_src(s_fish_obj[i], &dsc);
+    } else {
+        lv_image_set_src(s_fish_obj[i], &s_left[c.species][c.frame].dsc);
     }
 }
 
@@ -390,61 +453,40 @@ void tick_cb(lv_timer_t *timer) {
     if (dt <= 0.0f || dt > 0.5f) dt = 0.066f;
     s_last_tick_ms = now_ms;
 
-    // 鱼食下沉，落到沙底即消失
+    // 群心缓慢漂移
+    if ((int32_t)(now_ms - s_school_next_ms) >= 0) {
+        for (int k = 0; k < 3; ++k) {
+            s_school_tx[k] = 45.0f + random(0, 160);
+            s_school_ty[k] = rnd_range(110, 210);
+        }
+        s_school_next_ms = now_ms + 6000 + random(0, 4000);
+    }
+    for (int k = 0; k < 3; ++k) {
+        s_school_x[k] += (s_school_tx[k] - s_school_x[k]) * 0.25f * dt;
+        s_school_y[k] += (s_school_ty[k] - s_school_y[k]) * 0.25f * dt;
+    }
+
+    // 鱼食下沉
     for (int i = 0; i < kFoodMax; ++i) {
         if (!s_foods[i].alive) continue;
         s_foods[i].y += 18.0f * dt;
-        if (s_foods[i].y > 278) {
-            remove_food(i);
-            continue;
-        }
-        if (s_foods[i].obj != nullptr) {
+        if (s_foods[i].y > 278) { remove_food(i); continue; }
+        if (s_foods[i].obj != nullptr)
             lv_obj_set_pos(s_foods[i].obj, (int)s_foods[i].x, (int)s_foods[i].y);
-        }
     }
 
     for (int i = 0; i < kFishCount; ++i) {
         Creature &c = s_fish[i];
         const Behavior &bhv = kBhv[c.species];
-        const SpeciesAsset &asset = s_species[c.species];
+        const FishAsset &asset = s_asset[c.species];
+        const bool excited = now_ms < c.excite_ms;
+        const bool scared = now_ms < c.scare_ms;
 
-        // ---- 水母：上下脉动漂浮，水平缓慢漂移，完全不追鱼食 ----
-        if (c.species == kSpJellyfish) {
-            c.phase += dt * 3.0f;   // 与 10 帧开合同步：约 2.1s 一次完整收缩/舒张
-            if ((int32_t)(now_ms - c.next_turn_ms) >= 0) {
-                c.tx = kTankX0 + random(0, kTankX1 - kTankX0);
-                c.anchor_y = c.band_lo + random(0, (int)(c.band_hi - c.band_lo));
-                c.next_turn_ms = now_ms + 4000 + random(0, 4000);
-            }
-            const float dir = (c.tx - c.x) >= 0 ? bhv.cruise : -bhv.cruise;
-            c.vx += (dir - c.vx) * bhv.turn;
-            apply_separation(c, asset, dt);
-            c.x += c.vx * dt;
-            c.y = c.anchor_y + sinf(c.phase) * 10.0f;   // 伞体收缩式上下脉动
-            if (c.x < kTankX0) { c.x = kTankX0; c.vx = fabsf(c.vx); }
-            if (c.x > kTankX1) { c.x = kTankX1; c.vx = -fabsf(c.vx); }
-            if (c.y < kTankY0) c.y = kTankY0;
-            if (c.y > kTankY1) c.y = kTankY1;
-            // 帧与脉动相位同步：每 2π/10 换一帧（0.21s），伞体开合和上下浮动合拍
-            const int f = ((int)(c.phase / 0.6283185f)) % kSpFrameCount;
-            if (f != c.frame) {
-                c.frame = f;
-                if (s_fish_obj[i] != nullptr) {
-                    lv_image_set_src(s_fish_obj[i], &asset.right[f]);
-                }
-            }
-            if (s_fish_obj[i] != nullptr) {
-                lv_obj_set_pos(s_fish_obj[i], (int)c.x, (int)c.y);
-            }
-            continue;
-        }
+        if (bhv.chases_food) c.hunger += 0.05f * dt;
 
-        // ---- 其余物种：巡游 / 趋食 / 吃 ----
-        if (bhv.chases_food) c.hunger += 0.05f * dt;   // 每分钟约 +3，半小时左右饿透
-
+        // ---- 寻食 ----
         int target = -1;
-        const bool excited = now_ms < c.excite_ms;   // 撒食后 8s 内：饿不饿都抢
-        if (bhv.chases_food && (c.hunger > kMidLevel || excited)) {
+        if (bhv.chases_food && (c.hunger > kHungryLevel || excited)) {
             float best = 1e9f;
             for (int j = 0; j < kFoodMax; ++j) {
                 if (!s_foods[j].alive) continue;
@@ -454,35 +496,79 @@ void tick_cb(lv_timer_t *timer) {
             }
         }
 
-        float speed;
+        float speed = bhv.cruise;
         float turn = bhv.turn;
+
         if (target >= 0) {
             c.tx = s_foods[target].x;
             c.ty = s_foods[target].y;
-            if (excited) {
-                speed = bhv.sprint;         // 兴奋冲刺：明显快于平时追食
-                turn *= 2.2f;               // 转向更急，弧线小、有扑食感
-            } else {
-                speed = bhv.chase;
-                turn *= 1.4f;               // 饿了追食也比巡游灵活一点
-            }
+            speed = excited ? bhv.sprint : bhv.chase;
+            turn *= excited ? 2.2f : 1.4f;
+        } else if (scared) {
+            // 惊吓逃逸：朝远离冲击点的方向全速游
+            speed = bhv.sprint;
+            turn *= 2.0f;
         } else {
-            if ((int32_t)(now_ms - c.next_turn_ms) >= 0) {
-                c.tx = kTankX0 + random(0, kTankX1 - kTankX0);
-                c.ty = bhv.y_min + random(0, (int)(bhv.y_max - bhv.y_min));
-                c.next_turn_ms = now_ms + 2000 + random(0, 3000);
+            // ---- 群游轨道 / 个性巡游 ----
+            if (c.school >= 0) {
+                c.orbit_phase += dt * 1.1f;
+                const float cx = s_school_x[c.school];
+                const float cy = s_school_y[c.school];
+                c.tx = cx + cosf(c.orbit_phase) * c.orbit_r;
+                c.ty = cy + sinf(c.orbit_phase) * c.orbit_r * 0.55f;
+                // hoverer 个性：偶尔突发冲刺
+                if (bhv.pers == PERS_HOVERER) {
+                    c.dart_in -= dt;
+                    if (c.dart_in <= 0) {
+                        c.dart_ms = now_ms + 700;
+                        c.dart_in = rnd_range(4, 12);
+                    }
+                }
+            } else if (bhv.pers == PERS_LOAFER) {
+                // 贴底/贴玻璃停留：目标长时间不变
+                if ((int32_t)(now_ms - c.next_turn_ms) >= 0) {
+                    c.tx = rnd_range(kTankX0, kTankX1);
+                    c.ty = rnd_range((int)bhv.y_min, (int)bhv.y_max);
+                    c.next_turn_ms = now_ms + 5000 + random(0, 6000);
+                }
+                speed *= 0.65f;
+            } else if (bhv.pers == PERS_GULPER) {
+                // 上浮吞气：周期性游向水面
+                c.phase += dt * 0.35f;
+                if ((int32_t)(now_ms - c.next_turn_ms) >= 0) {
+                    const bool up = (sinf(c.phase) > 0.6f);
+                    c.ty = up ? bhv.y_min : rnd_range((int)bhv.y_min, (int)bhv.y_max);
+                    c.tx = rnd_range(kTankX0, kTankX1);
+                    c.next_turn_ms = now_ms + 2500 + random(0, 3000);
+                }
+            } else if (c.species == SP_CLOWN && i >= 24 && i <= 25) {
+                // 小丑鱼成群：跟随头鱼(i=23)位置 + 固定偏移，队形自带间距
+                const Creature &lead = s_fish[23];
+                c.tx = lead.x + (i == 24 ? -40.0f : 40.0f);
+                c.ty = lead.y + (i == 24 ? 12.0f : -12.0f);
+            } else if (c.species == SP_JELLY) {
+                // 水母：上下脉动漂浮 + 水平缓慢漂移，不追食、不跟随
+                c.phase += dt * 3.0f;
+                if ((int32_t)(now_ms - c.next_turn_ms) >= 0) {
+                    c.tx = rnd_range(kTankX0, kTankX1 - asset.w);
+                    c.next_turn_ms = now_ms + 4000 + random(0, 4000);
+                }
+                // 在自身水层内上下漂，两只水母相位已错开（初值不同）
+                const float mid = (bhv.y_min + bhv.y_max) * 0.5f;
+                c.ty = mid + 45.0f * sinf(c.phase);
+                speed = bhv.cruise * 0.6f;
+            } else {
+                if ((int32_t)(now_ms - c.next_turn_ms) >= 0) {
+                    c.tx = rnd_range(kTankX0, kTankX1 - asset.w);
+                    c.ty = rnd_range((int)bhv.y_min, (int)bhv.y_max);
+                    c.next_turn_ms = now_ms + 2000 + random(0, 3000);
+                }
             }
-            // 小丑鱼成群：以头鱼(i==0)为锚保持队形——跟随者盯"头鱼位置+固定偏移"，
-            // 队形自带间距（配合避让力不会再叠成一团）；追食时仍各自抢
-            if (c.species == kSpClownfish && i != 0) {
-                const Creature &lead = s_fish[0];
-                c.tx = lead.x + (i == 1 ? -38.0f : 36.0f);
-                c.ty = lead.y + (i == 1 ? -10.0f : 14.0f);
-            }
-            speed = bhv.cruise;
         }
 
-        // 朝目标缓转向（速度向量插值）：转向系数越小弧线越大（魔鬼鱼滑翔感）
+        if (now_ms < c.dart_ms) speed *= 2.0f;
+
+        // 朝目标缓转向
         float dx = c.tx - c.x, dy = c.ty - c.y;
         const float len = sqrtf(dx * dx + dy * dy) + 0.001f;
         dx = dx / len * speed;
@@ -493,59 +579,49 @@ void tick_cb(lv_timer_t *timer) {
         c.x += c.vx * dt;
         c.y += c.vy * dt;
 
-        // 边界反弹（撞墙把速度分量反转，别贴着边抖）；纵深限制按物种分层
+        // 边界反弹（按精灵尺寸留出右边/下边，避免魔鬼鱼等大精灵出屏）
+        const float x_hi = (float)(kTankX1 - asset.w + 8);
+        const float y_hi = bhv.y_max;
         if (c.x < kTankX0) { c.x = kTankX0; c.vx = fabsf(c.vx); }
-        if (c.x > kTankX1) { c.x = kTankX1; c.vx = -fabsf(c.vx); }
+        if (c.x > x_hi) { c.x = x_hi; c.vx = -fabsf(c.vx); }
         if (c.y < bhv.y_min) { c.y = bhv.y_min; c.vy = fabsf(c.vy); }
-        if (c.y > bhv.y_max) { c.y = bhv.y_max; c.vy = -fabsf(c.vy); }
+        if (c.y > y_hi) { c.y = y_hi; c.vy = -fabsf(c.vy); }
 
-        // 到嘴边就吃（按精灵实际尺寸算中心）
+        c.heading = atan2f(c.vy, c.vx);
+
+        // 吃食
         if (target >= 0) {
             const float ex = s_foods[target].x - (c.x + asset.w * 0.5f);
             const float ey = s_foods[target].y - (c.y + asset.h * 0.5f);
             if (ex * ex + ey * ey < 144.0f) {
                 remove_food(target);
                 c.hunger = 0.0f;
-                c.next_turn_ms = now_ms + 1500;   // 吃完顿个 1.5 秒
+                c.next_turn_ms = now_ms + 1500;
             }
         }
 
-        // 帧推进：小丑鱼摆尾快、魔鬼鱼大扇翼、海龟缓缓划水（各自 frame_ms）；
-        // 兴奋冲刺时摆尾/划鳍频率加倍，游动节奏和速度匹配
-        const uint32_t step_ms =
-            (target >= 0 && excited) ? asset.frame_ms / 2 : asset.frame_ms;
-        if ((int32_t)(now_ms - c.last_frame_ms) >= (int32_t)step_ms) {
-            c.frame = (c.frame + 1) % kSpFrameCount;
+        // 帧推进（兴奋/惊吓/冲刺时加倍）
+        uint32_t step = bhv.frame_ms;
+        if (excited || scared || now_ms < c.dart_ms) step /= 2;
+        if ((int32_t)(now_ms - c.last_frame_ms) >= (int32_t)step) {
+            c.frame = (c.frame + 1) % asset.nframes;
             c.last_frame_ms = now_ms;
-            if (s_fish_obj[i] != nullptr) {
-                lv_image_set_src(s_fish_obj[i], c.facing == 0
-                                 ? &asset.right[c.frame] : &asset.left[c.frame].dsc);
-            }
+            set_fish_facing(c, i);
+        }
+
+        // 朝向切换（水母左右对称，不翻转）
+        const int want_facing = (c.species == SP_JELLY) ? 0 : (c.vx >= 0 ? 0 : 1);
+        if (want_facing != c.facing) {
+            c.facing = want_facing;
+            set_fish_facing(c, i);
         }
 
         if (s_fish_obj[i] != nullptr) {
-            if (c.vx > 2.0f && c.facing != 0) {
-                c.facing = 0;
-                lv_image_set_src(s_fish_obj[i], &asset.right[c.frame]);
-            } else if (c.vx < -2.0f && c.facing != 1) {
-                c.facing = 1;
-                lv_image_set_src(s_fish_obj[i], &asset.left[c.frame].dsc);
-            }
-            // 轻微上下浮动，别游得像贴图在平移（海龟几乎不浮）
-            const float bob = (c.species == kSpTurtle ? 0.6f : 1.5f) *
-                              sinf(now_ms * 0.004f + i * 1.7f);
+            float bob_amp = 1.2f;
+            if (c.species == SP_TURTLE || c.species == SP_MANTA) bob_amp = 0.5f;  // 大鱼几乎不浮
+            if (c.species == SP_JELLY) bob_amp = 0.0f;                           // 水母靠脉动帧
+            const float bob = bob_amp * sinf(now_ms * 0.004f + i * 1.7f);
             lv_obj_set_pos(s_fish_obj[i], (int)c.x, (int)(c.y + bob));
-        }
-    }
-
-    // 水草随水流摆动：160ms 换帧（1.6s 一循环），三丛起始帧已错开
-    if ((int32_t)(now_ms - s_plant_last_ms) >= 160) {
-        s_plant_last_ms = now_ms;
-        for (int i = 0; i < 3; ++i) {
-            s_plant_frame[i] = (s_plant_frame[i] + 1) % kSpFrameCount;
-            if (s_plant_obj[i] != nullptr) {
-                lv_image_set_src(s_plant_obj[i], &s_plant_dsc[s_plant_frame[i]]);
-            }
         }
     }
 
@@ -554,7 +630,7 @@ void tick_cb(lv_timer_t *timer) {
         Bubble &b = s_bubbles[i];
         b.y -= b.speed * dt;
         if (b.y < kTankY0) {
-            b.base_x = 20 + random(0, 200);
+            b.base_x = 30 + random(0, 180);
             b.y = 282;
             b.speed = 14.0f + random(0, 90) / 10.0f;
         }
@@ -569,7 +645,6 @@ void tick_cb(lv_timer_t *timer) {
 
 // ================= 对外接口 =================
 
-// 一次性资源准备（Flash 描述符 / PSRAM 镜像 / 程序化图形）+ 初始状态
 void fish_tank_init() {
     if (s_assets_ready) return;
     ensure_assets();
@@ -577,47 +652,35 @@ void fish_tank_init() {
     s_assets_ready = true;
 }
 
-// 每次进入鱼缸页都重建 LVGL 对象：离页时 screen 上的对象随页面销毁、
-// 指针被清空，若只在首次创建，二次进页就只剩背景（鱼/水草/气泡全丢）。
-// 这里不碰 s_assets_ready 与 s_fish[] 状态，切页后鱼的位置/饥饿保持不变。
 void create_fishtank_objs() {
-    // 水草三丛（共用一组 10 帧摆动精灵，起始帧错开）
-    const int plant_pos[3][2] = {{6, 242}, {196, 246}, {98, 252}};
-    for (int i = 0; i < 3; ++i) {
-        s_plant_obj[i] = lv_image_create(guider_ui.screen_fishtank);
-        lv_image_set_src(s_plant_obj[i], &s_plant_dsc[s_plant_frame[i]]);
-        lv_obj_set_pos(s_plant_obj[i], plant_pos[i][0], plant_pos[i][1]);
-    }
+    // 缸底造景带（先建，z 序在水草/鱼之下；顶边渐隐融入水体）
+    s_rocks_obj = lv_image_create(guider_ui.screen_fishtank);
+    lv_image_set_src(s_rocks_obj, &s_rocks_dsc);
+    lv_obj_set_pos(s_rocks_obj, 0, 320 - AQUARIUM_ROCKS_H_PIX);
 
-    // 生物（lv_image 默认不可点击，点击/手势都落到 screen）
+    // 鱼
     for (int i = 0; i < kFishCount; ++i) {
-        const int sp = s_fish[i].species;
         s_fish_obj[i] = lv_image_create(guider_ui.screen_fishtank);
-        const int f = s_fish[i].frame;
-        lv_image_set_src(s_fish_obj[i],
-                         s_fish[i].facing == 0 ? &s_species[sp].right[f] : &s_species[sp].left[f].dsc);
+        set_fish_facing(s_fish[i], i);
         lv_obj_set_pos(s_fish_obj[i], (int)s_fish[i].x, (int)s_fish[i].y);
     }
-
     // 气泡
     for (int i = 0; i < kBubbleCount; ++i) {
         s_bubble_obj[i] = lv_image_create(guider_ui.screen_fishtank);
         lv_image_set_src(s_bubble_obj[i], &s_bubble_img.dsc);
         lv_obj_set_pos(s_bubble_obj[i], (int)s_bubbles[i].x, (int)s_bubbles[i].y);
     }
-
-    // 已撒但还没被吃完的鱼食重新挂上屏（切页不丢）
+    // 未吃完的鱼食
     for (int i = 0; i < kFoodMax; ++i) {
-        if (s_foods[i].alive) {
+        if (s_foods[i].alive)
             s_foods[i].obj = make_food_obj(guider_ui.screen_fishtank, s_foods[i]);
-        }
     }
 }
 
 void fishtank_screen_load(SCREEN_LOAD_STAUS loadStatus) {
     if (loadStatus == LOADED) {
-        fish_tank_init();          // 仅首次：资源与状态
-        create_fishtank_objs();    // 每次进页：重建屏幕对象
+        fish_tank_init();
+        create_fishtank_objs();
         s_last_tick_ms = millis();
         if (s_timer == nullptr) s_timer = lv_timer_create(tick_cb, kTickMs, nullptr);
     } else {
@@ -625,19 +688,30 @@ void fishtank_screen_load(SCREEN_LOAD_STAUS loadStatus) {
             lv_timer_delete(s_timer);
             s_timer = nullptr;
         }
-        for (int i = 0; i < 3; ++i) s_plant_obj[i] = nullptr;
+        s_rocks_obj = nullptr;
         for (int i = 0; i < kFishCount; ++i) s_fish_obj[i] = nullptr;
         for (int i = 0; i < kBubbleCount; ++i) s_bubble_obj[i] = nullptr;
         for (int i = 0; i < kFoodMax; ++i) s_foods[i].obj = nullptr;
     }
 }
 
-// 点击鱼缸 → 手动撒鱼食（LVGL 线程）
+// 点击鱼缸：投喂 + 惊吓（附近鱼逃逸）
 void fishtank_on_tap(int x, int y) {
     if (x < 10) x = 10;
-    if (x > 220) x = 220;
+    if (x > 230) x = 230;
     if (y < kTankY0) y = kTankY0;
-    if (y > 200) y = 200;
+    if (y > 250) y = 250;
     spawn_food((float)x, (float)y);
+    // tapWater：冲击波让附近鱼短暂逃逸
+    const uint32_t until = millis() + 1200;
+    for (int i = 0; i < kFishCount; ++i) {
+        Creature &c = s_fish[i];
+        const float dx = c.x - x, dy = c.y - y;
+        if (dx * dx + dy * dy < 90.0f * 90.0f) {
+            c.scare_ms = until;
+            const float d = sqrtf(dx * dx + dy * dy) + 0.001f;
+            c.vx += dx / d * 60.0f;
+            c.vy += dy / d * 60.0f;
+        }
+    }
 }
-

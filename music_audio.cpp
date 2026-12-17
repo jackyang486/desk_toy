@@ -1,3 +1,9 @@
+// 覆盖 audio-tools 的 TCP 连接超时（库里 URLStream.h 用 #ifndef 包裹，可在编译前定义）。
+// 默认 15000ms 太长：本网络下 TCP SYN 首包常丢，库会在 15s 内反复重传 SYN 才放弃，
+// 体感就是"等十几秒才连上"。降到 6000ms：仍够正常握手(实测 1.7~2.2s)+约 2 次 SYN 重传，
+// 失败时快速返回，交给上层 net_task 的快速重试窗口去重连（诊断已证明"再连一次就通"）。
+#define URL_CONNECT_TIMEOUT_MS 6000
+
 #include "music_audio.h"
 #include "esp_heap_caps.h"
 
@@ -21,9 +27,11 @@
                                             // TLS 握手超时（实测握手就要 1.7~2.2s，3s 会误杀）
 #define STALL_TIMEOUT_MS       30000        // 连续这么久完全没有数据才判定断流并重连
                                             // （只要 TCP 在线就继续等，抖动不重连）
-#define STREAM_RETRY_MIN_MS    3000         // 重连最小间隔（Icecast 有单 IP 并发上限，
-                                            // 重连太勤会被临时拒绝，退避要够长）
+#define STREAM_RETRY_MIN_MS    3000         // 长退避基准间隔（Icecast 有单 IP 并发上限，
+                                            // 重连太勤会被临时拒绝）
 #define STREAM_RETRY_MAX_MS    30000
+#define STREAM_FAST_RETRY_N    3            // 前 N 次失败走快速重试（应对 TCP SYN 偶发丢失）
+#define STREAM_FAST_RETRY_MS   800          // 快速重试间隔（需 > RTT，避免无效 SYN 风暴）
 
 enum PlayerCmd : uint8_t { PCMD_IDLE = 0, PCMD_PLAY, PCMD_PLAY_STREAM, PCMD_ABORT };
 
@@ -527,9 +535,16 @@ static void decode_stream(const char *url, const std::shared_ptr<ai_vox::AudioDe
         if (g_cmd != PCMD_IDLE || !g_run) break;            // 本地停止/切台：直接退出
         if (g_net_fail) {
             if (++fails > 100) { printf("[radio] too many retries, give up\n"); break; }
-            uint32_t delay_ms = STREAM_RETRY_MIN_MS * (uint32_t)fails;
-            if (delay_ms > STREAM_RETRY_MAX_MS) delay_ms = STREAM_RETRY_MAX_MS;
-            printf("[radio] reconnect in %ums\n", (unsigned)delay_ms);
+            // 快速重试窗口：前几次失败用短间隔（TCP SYN 首包偶发丢失，再连一次通常就通），
+            // 连续多次仍失败才退回长退避，避免触发 Icecast 单 IP 并发限制。
+            uint32_t delay_ms;
+            if (fails <= STREAM_FAST_RETRY_N) {
+                delay_ms = STREAM_FAST_RETRY_MS;
+            } else {
+                delay_ms = STREAM_RETRY_MIN_MS * (uint32_t)(fails - STREAM_FAST_RETRY_N);
+                if (delay_ms > STREAM_RETRY_MAX_MS) delay_ms = STREAM_RETRY_MAX_MS;
+            }
+            printf("[radio] reconnect in %ums (fail #%u)\n", (unsigned)delay_ms, (unsigned)fails);
             for (uint32_t waited = 0; waited < delay_ms && g_run && g_cmd == PCMD_IDLE; waited += 50) {
                 vTaskDelay(pdMS_TO_TICKS(50));
             }

@@ -29,6 +29,7 @@ void events_init_screen_home(lv_ui *ui);
 void events_init_screen_game(lv_ui *ui);
 void events_init_screen_camera(lv_ui *ui);
 void events_init_screen_fishtank(lv_ui *ui);
+void events_init_screen_record_vol(lv_ui *ui);
 
 #ifdef __cplusplus
 }

@@ -23,6 +23,7 @@
 #include "lottie.h"
 #include "game.h"
 #include "fishtank.h"
+#include "record_vol.h"
 #include "battery.h"
 #include "power_on_notice.h"
 
@@ -272,6 +273,7 @@ void lvgl_user_init(void)
     lv_screen_param.weather_screen_load = weather_screen_load;
     lv_screen_param.game_screen_load = game_screen_load;
     lv_screen_param.fishtank_screen_load = fishtank_screen_load;
+    lv_screen_param.record_vol_screen_load = record_vol_screen_load;
     screen_load_register(&lv_screen_param);
 
     setup_ui(&guider_ui);

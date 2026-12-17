@@ -125,7 +125,7 @@ int MusicTag::cover_draw(JPEGDRAW *draw) {
 
 void MusicTag::reset_cover(lv_obj_t *img) const {
     if (img != nullptr) {
-        lv_image_set_src(img, &_cover_2_RGB565A8_180x180);
+        lv_image_set_src(img, &_music_cover_RGB565A8_180x180);
         lv_image_set_pivot(img, 50, 50);
         lv_image_set_scale(img, LV_SCALE_NONE);
     }

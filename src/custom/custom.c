@@ -698,6 +698,8 @@ void screen_load_execute(lv_obj_t *obj,SCREEN_LOAD_STAUS loadStatus){
         screen_load_method->game_screen_load(loadStatus);
     }else if(obj == guider_ui.screen_fishtank){
         screen_load_method->fishtank_screen_load(loadStatus);
+    }else if(obj == guider_ui.screen_record_vol){
+        screen_load_method->record_vol_screen_load(loadStatus);
     }
 
 }

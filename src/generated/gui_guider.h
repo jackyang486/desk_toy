@@ -81,31 +81,26 @@ lv_obj_t *screen_weather;
 	lv_obj_t *screen_music;
 	bool screen_music_del;
 	lv_obj_t *screen_music_player;
-	lv_obj_t *screen_music_next_img;
-	lv_obj_t *screen_music_pause_img;
-	lv_obj_t *screen_music_pause_img_label;
-	lv_obj_t *screen_music_top_img;
-	lv_obj_t *screen_music_album_img;
-	lv_obj_t *screen_music_bottom_img;
 	lv_obj_t *screen_music_slider;
-	lv_obj_t *screen_music_label_music_name;
 	lv_obj_t *screen_music_label_slider_time;
-	lv_obj_t *screen_music_playing_img;
-	lv_obj_t *screen_music_playing_img_label;
-	lv_obj_t *screen_music_btn_list;
-	lv_obj_t *screen_music_btn_list_label;
-	lv_obj_t *screen_music_btn_loop;
-	lv_obj_t *screen_music_btn_loop_label;
-	lv_obj_t *screen_music_btn_rnd;
-	lv_obj_t *screen_music_btn_rnd_label;
-	lv_obj_t *screen_music_img_pre;
+	lv_obj_t *screen_music_label_title;
+	lv_obj_t *screen_music_cont_cover;
+	lv_obj_t *screen_music_album_img;
+	lv_obj_t *screen_music_label_music_name;
+	lv_obj_t *screen_music_cont_operate;
+	lv_obj_t *screen_music_imgbtn_pre;
+	lv_obj_t *screen_music_imgbtn_pre_label;
+	lv_obj_t *screen_music_imgbtn_next;
+	lv_obj_t *screen_music_imgbtn_next_label;
+	lv_obj_t *screen_music_imgbtn_play;
+	lv_obj_t *screen_music_imgbtn_play_label;
+	lv_obj_t *screen_music_imgbtn_list;
+	lv_obj_t *screen_music_imgbtn_list_label;
+	lv_obj_t *screen_music_imgbtn_rnd;
+	lv_obj_t *screen_music_imgbtn_rnd_label;
 	lv_obj_t *screen_music_player_list;
 	lv_obj_t *screen_music_list_music;
 	lv_obj_t *screen_music_list_music_item0;
-	lv_obj_t *screen_music_btn_music;
-	lv_obj_t *screen_music_btn_music_label;
-	lv_obj_t *screen_music_label_title;
-	lv_obj_t *screen_music_cont_cover;
 	lv_obj_t *screen_music_label_song_name;
 	lv_obj_t *screen_robot;
 	bool screen_robot_del;
@@ -115,10 +110,12 @@ lv_obj_t *screen_weather;
 	bool screen_radio_del;
 	lv_obj_t *screen_radio_img_cover;
 	lv_obj_t *screen_radio_cont_control;
-	lv_obj_t *screen_radio_img_play;
-	lv_obj_t *screen_radio_img_next;
-	lv_obj_t *screen_radio_img_prev;
-	lv_obj_t *screen_radio_img_pause;
+	lv_obj_t *screen_radio_imgbtn_playing;
+	lv_obj_t *screen_radio_imgbtn_playing_label;
+	lv_obj_t *screen_radio_imgbtn_next;
+	lv_obj_t *screen_radio_imgbtn_next_label;
+	lv_obj_t *screen_radio_imgbtn_pre;
+	lv_obj_t *screen_radio_imgbtn_pre_label;
 	lv_obj_t *screen_radio_label_title;
 	lv_obj_t *screen_radio_label_radio_name;
 	lv_obj_t *screen_anim;
@@ -137,6 +134,7 @@ lv_obj_t *screen_weather;
 	lv_obj_t *screen_home_img_weather;
 	lv_obj_t *screen_home_img_camera;
 	lv_obj_t *screen_home_img_fish;
+	lv_obj_t *screen_home_img_record_vol;
 	lv_obj_t *screen_game;
 	bool screen_game_del;
 	lv_obj_t *screen_game_list_game;
@@ -152,6 +150,23 @@ lv_obj_t *screen_weather;
 	lv_obj_t *screen_fishtank;
 	bool screen_fishtank_del;
 	lv_obj_t *screen_fishtank_cont_sand;
+	lv_obj_t *screen_record_vol;
+	bool screen_record_vol_del;
+	lv_obj_t *screen_record_vol_cont_main;
+	lv_obj_t *screen_record_vol_cont_wave;
+	lv_obj_t *screen_record_vol_list_records;
+	lv_obj_t *screen_record_vol_cont_status;
+	lv_obj_t *screen_record_vol_label_list;
+	lv_obj_t *screen_record_vol_img_mic;
+	lv_obj_t *screen_record_vol_label_status;
+	lv_obj_t *screen_record_vol_label_count_time;
+	lv_obj_t *screen_record_vol_cont_operate;
+	lv_obj_t *screen_record_vol_btn_record;
+	lv_obj_t *screen_record_vol_btn_record_label;
+	lv_obj_t *screen_record_vol_btn_acc;
+	lv_obj_t *screen_record_vol_btn_acc_label;
+	lv_obj_t *screen_record_vol_btn_dec;
+	lv_obj_t *screen_record_vol_btn_dec_label;
 	lv_obj_t *g_kb_top_layer;
 }lv_ui;
 
@@ -191,6 +206,7 @@ void setup_scr_screen_home(lv_ui *ui);
 void setup_scr_screen_game(lv_ui *ui);
 void setup_scr_screen_camera(lv_ui *ui);
 void setup_scr_screen_fishtank(lv_ui *ui);
+void setup_scr_screen_record_vol(lv_ui *ui);
 LV_IMAGE_DECLARE(screen_weather_animimg_astronauti0);
 LV_IMAGE_DECLARE(screen_weather_animimg_astronauti1);
 LV_IMAGE_DECLARE(screen_weather_animimg_astronauti2);
@@ -239,15 +255,16 @@ LV_IMAGE_DECLARE(wifi_fill);
 LV_IMAGE_DECLARE(_temperature_RGB565A8_24x24);
 LV_IMAGE_DECLARE(_humidity_RGB565A8_24x24);
 LV_IMAGE_DECLARE(no_wifi);
-LV_IMAGE_DECLARE(_btn_rnd_RGB565A8_40x40);
-LV_IMAGE_DECLARE(_btn_next_RGB565A8_40x40);
-LV_IMAGE_DECLARE(_btn_prev_RGB565A8_40x40);
-LV_IMAGE_DECLARE(_btn_pause_RGB565A8_40x40);
-LV_IMAGE_DECLARE(_cover_2_RGB565A8_180x180);
-LV_IMAGE_DECLARE(_wave_top_RGB565A8_240x34);
-LV_IMAGE_DECLARE(_wave_bottom_RGB565A8_240x34);
-LV_IMAGE_DECLARE(_btn_loop_RGB565A8_40x40);
-LV_IMAGE_DECLARE(_btn_play_RGB565A8_40x40);
+
+LV_IMAGE_DECLARE(_music_player_bg_RGB565A8_240x320);
+LV_IMAGE_DECLARE(_icon_prev_RGB565A8_30x30);
+LV_IMAGE_DECLARE(_icon_next_RGB565A8_30x30);
+LV_IMAGE_DECLARE(_btn_play_RGB565A8_30x30);
+LV_IMAGE_DECLARE(_btn_pause_RGB565A8_30x30);
+LV_IMAGE_DECLARE(_icon_menu_RGB565A8_30x30);
+LV_IMAGE_DECLARE(_music_cover_RGB565A8_180x180);
+LV_IMAGE_DECLARE(_mode_sequence_RGB565A8_30x30);
+LV_IMAGE_DECLARE(_mode_shuffle_RGB565A8_30x30);
 LV_IMAGE_DECLARE(Music);
 
 LV_IMG_DECLARE(t0);
@@ -286,25 +303,26 @@ LV_IMAGE_DECLARE(_Weather_RGB565A8_50x50);
 LV_IMAGE_DECLARE(_game_RGB565A8_50x50);
 LV_IMAGE_DECLARE(_Camera_RGB565A8_50x50);
 LV_IMAGE_DECLARE(_Fish_RGB565A8_50x50);
+LV_IMAGE_DECLARE(_record_vol_RGB565A8_50x50);
 LV_IMAGE_DECLARE(_time_RGB565A8_30x30);
 LV_IMAGE_DECLARE(_volume_RGB565A8_30x30);
 LV_IMAGE_DECLARE(_sun_RGB565A8_30x30);
 LV_IMAGE_DECLARE(_wifiEnbale_RGB565A8_30x30);
 LV_IMAGE_DECLARE(_station_artwork_130_RGB565A8_130x130);
-LV_IMAGE_DECLARE(_btn_play_RGB565A8_30x30);
-LV_IMAGE_DECLARE(_icon_next_RGB565A8_30x30);
-LV_IMAGE_DECLARE(_icon_prev_RGB565A8_30x30);
-LV_IMAGE_DECLARE(_btn_pause_RGB565A8_30x30);
-
+LV_IMAGE_DECLARE(_micro_press_RGB565A8_30x30);
+LV_IMAGE_DECLARE(_icon_play_2x_RGB565A8_40x40);
+LV_IMAGE_DECLARE(_icon_stop_2x_RGB565A8_40x40);
+LV_IMAGE_DECLARE(_icon_ff_2x_RGB565A8_40x40);
+LV_IMAGE_DECLARE(_icon_rew_2x_RGB565A8_40x40);
 
 LV_FONT_DECLARE(lv_font_montserratMedium_16)
 LV_FONT_DECLARE(lv_font_SourceHanSerifSC_Regular_20)
 LV_FONT_DECLARE(lv_font_montserratMedium_18)
 LV_FONT_DECLARE(lv_font_montserratMedium_12)
 LV_FONT_DECLARE(lv_font_SourceHanSerifSC_Regular_16)
-LV_FONT_DECLARE(lv_font_montserratMedium_17)
 LV_FONT_DECLARE(lv_font_montserratMedium_8)
 LV_FONT_DECLARE(lv_font_montserratMedium_20)
+LV_FONT_DECLARE(lv_font_SourceHanSerifSC_Regular_18)
 
 
 #ifdef __cplusplus

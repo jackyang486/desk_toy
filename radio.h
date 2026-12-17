@@ -10,6 +10,7 @@
 typedef struct RadioInfo {
     const char* name;
     const char* url;
+    const char* favicon;   // 在线封面图 URL（可为空，空则显示内置默认封面）
 };
 
 class Radio {

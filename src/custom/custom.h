@@ -41,6 +41,7 @@ typedef struct {
     screen_load_callback_t weather_screen_load;
     screen_load_callback_t game_screen_load;
     screen_load_callback_t fishtank_screen_load;
+    screen_load_callback_t record_vol_screen_load;
 }screen_load;
 
 typedef struct {
@@ -88,6 +89,11 @@ void weather_play_init(void);
 void show_toast(lv_obj_t *parent, const char *msg);
 void music_list_open(void);
 void fishtank_on_tap(int x, int y);     // 点击鱼缸页面任意位置撒鱼食
+void volume_recording();    //录音
+void volume_stop();         //停止录音
+void volume_acc();          //倍速，x1.5, x2.0
+void volume_dec();          //慢速，x1, x0.5
+void record_list();         //展开录音列表
 #ifdef __cplusplus
 }
 #endif

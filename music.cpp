@@ -391,8 +391,7 @@ void Music_player::play_music()
     if(current_music < 0) current_music = music_files.size() - 1;
     if(current_music >= music_files.size()) current_music = 0;
     const char *musicFile = music_files.at(current_music);  // 路径池里的指针，不产生任何分配
-    lv_obj_clear_flag(guider_ui.screen_music_pause_img, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(guider_ui.screen_music_playing_img, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_state(guider_ui.screen_music_imgbtn_play, LV_STATE_CHECKED);
     char fullPath[256];
     lv_snprintf(fullPath, sizeof(fullPath), "%s/%s","/music", musicFile);
     // 先用文件名占位；解析到 ID3 后再换成"歌手 - 歌名"
@@ -739,8 +738,6 @@ void Music_player::music_loop(SCREEN_LOAD_STAUS playerLoadStatus){
         musicTag.unload();              // 进页面先清掉上一轮残留的标签（下次 load 时才分配）
         list_is_touching = false;
         scan_songs();
-        // 从上次退出时记住的索引续播：曲库非空且索引有效才采用。
-        // play_music() 里有越界归零兜底，这里额外夹一下让列表窗口也落在合法范围。
         if (!music_files.empty()) {
             uint16_t saved = load_last_music_index();
             if (saved >= music_files.size()) saved = 0;
@@ -767,12 +764,11 @@ void Music_player::music_loop(SCREEN_LOAD_STAUS playerLoadStatus){
         if (music_timer == NULL) {
             music_timer = lv_timer_create(lv_timer_refresh_time, 50, NULL);
         }
-            playEnable = true;
-            // 启动播放引擎：静态栈解码任务把 PCM 直接 Write 给 AudioDeviceEs8311
-            music_audio.begin();
-            rgb_led_init();                 // WS2812B 响度灯（GPIO42）
-            vTaskDelay(pdMS_TO_TICKS(50));
-            play_music();
+        playEnable = true;
+        music_audio.begin();
+        rgb_led_init();                 // WS2812B 响度灯（GPIO42）
+        vTaskDelay(pdMS_TO_TICKS(50));
+        play_music();
     }else{
         lv_obj_clear_flag(page_head.time_label,LV_OBJ_FLAG_HIDDEN);
         playEnable = false;
@@ -788,8 +784,6 @@ void Music_player::music_loop(SCREEN_LOAD_STAUS playerLoadStatus){
         musicTag.unload();
         music_audio.end();
         rgb_led_off();
-        // 曲库列表保留（clear 只重置计数不释放池内存，占用极小）：
-        // MCP "播放xxx歌曲" 随时要用它匹配歌名，退页清掉会导致曲库为空
         lv_obj_clean(guider_ui.screen_music_list_music);
         list_swipe_registered = false;
     }
