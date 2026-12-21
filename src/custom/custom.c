@@ -87,12 +87,70 @@ void show_toast(lv_obj_t *parent, const char *msg)
     lv_timer_set_repeat_count(timer, 1);         /* 仅触发一次 */
 }
 
+// 控制面板下滑/收起动画：展开 0,0，收起 y=-155（完全移出屏幕顶）
+#define CONTROL_PANEL_Y_OPEN   0
+#define CONTROL_PANEL_Y_CLOSE  (-155)   // 面板高 155
+static bool s_control_panel_expanded = false;
+
+// 收起动画完成回调：动画结束后隐藏面板、恢复顶部条
+static void control_panel_anim_completed_cb(lv_anim_t *a) {
+    (void)a;
+    if (!s_control_panel_expanded) {
+        lv_obj_add_flag(page_head.control_panel, LV_OBJ_FLAG_HIDDEN);
+        if (page_head.pageHeadCont != NULL)
+            lv_obj_clear_flag(page_head.pageHeadCont, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+// 通用 y 动画：从 cur 滑到 target，dur 毫秒，path 缓动
+static void control_panel_animate_to(int32_t cur, int32_t target, uint32_t dur,
+                                     lv_anim_path_cb_t path) {
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, page_head.control_panel);
+    lv_anim_set_exec_cb(&a, (lv_anim_exec_xcb_t)lv_obj_set_y);
+    lv_anim_set_values(&a, cur, target);
+    lv_anim_set_time(&a, dur);
+    lv_anim_set_path_cb(&a, path);
+    lv_anim_set_completed_cb(&a, control_panel_anim_completed_cb);
+    lv_anim_start(&a);
+}
+
+// 递归给对象子树开启事件冒泡，使点击能冒泡到 lv_layer_top() 触发面板切换。
+// 交互控件（slider/switch/button）不开启：它们本身不冒泡，点它们调设置/开关时不会误收起面板。
+static void enable_bubble_recursive(lv_obj_t *obj) {
+    if (obj == NULL) return;
+    if (!lv_obj_has_class(obj, &lv_slider_class) &&
+        !lv_obj_has_class(obj, &lv_switch_class) &&
+        !lv_obj_has_class(obj, &lv_button_class)) {
+        lv_obj_add_flag(obj, LV_OBJ_FLAG_EVENT_BUBBLE);
+    }
+    uint32_t n = lv_obj_get_child_count(obj);
+    for (uint32_t i = 0; i < n; i++) {
+        enable_bubble_recursive(lv_obj_get_child(obj, (int32_t)i));
+    }
+}
+
 void page_head_click_handler(lv_event_t *e){
-     if(lv_obj_has_flag(page_head.control_panel,LV_OBJ_FLAG_HIDDEN)){
-        lv_obj_clear_flag(page_head.control_panel,LV_OBJ_FLAG_HIDDEN);
-     }else{
-        lv_obj_add_flag(page_head.control_panel,LV_OBJ_FLAG_HIDDEN);
-     }       
+    if (page_head.control_panel == NULL) return;
+
+    // 连点保护：清掉本对象正在进行的 y 动画，以当前实际位置为起点
+    lv_anim_delete(page_head.control_panel, (lv_anim_exec_xcb_t)lv_obj_set_y);
+
+    s_control_panel_expanded = !s_control_panel_expanded;
+    if (s_control_panel_expanded) {
+        // 第一次点击：隐藏顶部条，面板从屏幕上方滑出到 0,0
+        if (page_head.pageHeadCont != NULL)
+            lv_obj_add_flag(page_head.pageHeadCont, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(page_head.control_panel, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_y(page_head.control_panel, CONTROL_PANEL_Y_CLOSE);
+        control_panel_animate_to(CONTROL_PANEL_Y_CLOSE, CONTROL_PANEL_Y_OPEN, 300,
+                                 lv_anim_path_ease_out);
+    } else {
+        // 第二次点击：面板滑回屏幕上方，动画完成后恢复顶部条
+        control_panel_animate_to(CONTROL_PANEL_Y_OPEN, CONTROL_PANEL_Y_CLOSE, 250,
+                                 lv_anim_path_ease_in);
+    }
 }
 
 void time_change_handler(lv_event_t *e){
@@ -298,7 +356,7 @@ void create_head(){
 
   //Write codes screen_game_cont_control
     page_head.control_panel = lv_obj_create(lv_layer_top());
-    lv_obj_set_pos(page_head.control_panel, 0, 30);
+    lv_obj_set_pos(page_head.control_panel, 0, -155);  // 收起态：移出屏幕顶，点击后滑到 0,0
     lv_obj_set_size(page_head.control_panel, 240, 155);
     lv_obj_set_scrollbar_mode(page_head.control_panel, LV_SCROLLBAR_MODE_OFF);
 
@@ -655,7 +713,12 @@ void create_head(){
      lv_obj_set_style_text_align(btn_usb_disk, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN|LV_STATE_DEFAULT);
 
 
-    lv_obj_add_event_cb(page_head.pageHeadCont,page_head_click_handler,LV_EVENT_CLICKED,NULL);   
+    // 事件绑在 lv_layer_top()：pageHeadCont 隐藏后仍能收到点击（靠子对象冒泡上来），
+    // 从而在面板展开时再次点击可收起。layer_top 不加 CLICKABLE，保持点击穿透到子对象。
+    // 给两个容器子树开启冒泡（交互控件除外），点击顶部条/面板空白区即可切换。
+    enable_bubble_recursive(page_head.pageHeadCont);
+    enable_bubble_recursive(page_head.control_panel);
+    lv_obj_add_event_cb(lv_layer_top(), page_head_click_handler, LV_EVENT_CLICKED, NULL);
     lv_obj_add_event_cb(page_head.time_silder,time_change_handler,LV_EVENT_VALUE_CHANGED,NULL);
     lv_obj_add_event_cb(page_head.sun_silder,sun_change_handler,LV_EVENT_VALUE_CHANGED,NULL);
     lv_obj_add_event_cb(page_head.volume_silder,volume_change_handler,LV_EVENT_VALUE_CHANGED,NULL);

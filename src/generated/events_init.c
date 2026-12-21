@@ -508,7 +508,7 @@ static void screen_home_img_radio_event_handler (lv_event_t *e)
     switch (code) {
     case LV_EVENT_CLICKED:
     {
-        ui_load_scr_animation(&guider_ui, &guider_ui.screen_radio, guider_ui.screen_radio_del, &guider_ui.screen_home_del, setup_scr_screen_radio, LV_SCR_LOAD_ANIM_OVER_LEFT, 500, 200, false, true);
+        ui_load_scr_animation(&guider_ui, &guider_ui.screen_radio, guider_ui.screen_radio_del, &guider_ui.screen_home_del, setup_scr_screen_radio, LV_SCR_LOAD_ANIM_OVER_LEFT, 500, 200, false, false);
         break;
     }
     default:

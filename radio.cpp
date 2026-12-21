@@ -44,12 +44,18 @@ char *pool_str(const char *src) {
     return p;
 }
 
-// Radio Browser 节点（HTTP 明文，省 TLS 握手；多个节点容错）
-static const char *kApiNodes[] = {
-    "http://de1.api.radio-browser.info/json/stations/search?countrycode=CN&codec=mp3&hidebroken=true&order=votes&limit=32",
-    "http://nl1.api.radio-browser.info/json/stations/search?countrycode=CN&codec=mp3&hidebroken=true&order=votes&limit=32",
-    "http://all.api.radio-browser.info/json/stations/search?countrycode=CN&codec=mp3&hidebroken=true&order=votes&limit=32",
+// 搜索参数：is_https=false 只返回 HTTP 明文电台流。ESP32 走 TLS 握手常因 SYN 丢包
+// 等 15s，明文流彻底绕开 TLS，解决"等十几秒才连上"。代价是没有加密台（可接受）。
+static const char *kSearchQuery =
+    "/json/stations/search?countrycode=CN&codec=mp3&is_https=false&hidebroken=true&order=votes&limit=32";
+
+// 静态节点域名（HTTP 明文，省 TLS 握手）；全失败时再动态发现（见 discover_nodes）
+static const char *kApiHosts[] = {
+    "de1.api.radio-browser.info",
+    "nl1.api.radio-browser.info",
+    "all.api.radio-browser.info",
 };
+constexpr size_t kApiHostCount = sizeof(kApiHosts) / sizeof(kApiHosts[0]);
 
 bool parse_stations(Stream &stream) {
     JsonDocument doc;                      // ArduinoJson 7：内存池自动增长，无需指定容量
@@ -96,6 +102,62 @@ bool parse_stations(Stream &stream) {
     return true;
 }
 
+// 向单个 node 发起一次搜索请求并解析；成功返回 true
+bool fetch_from(const char *host) {
+    char url[256];
+    snprintf(url, sizeof(url), "http://%s%s", host, kSearchQuery);
+    HTTPClient http;
+    WiFiClient client;
+    if (!http.begin(client, url)) {
+        printf("[radio] begin failed: %s\n", host);
+        return false;
+    }
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    http.useHTTP10(true);              // 避免 chunked，返回原始 JSON 码流给 ArduinoJson
+    http.setTimeout(12000);
+    http.setUserAgent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+    http.addHeader("Accept-Encoding", "identity");
+    const uint32_t t0 = millis();
+    const int code = http.GET();
+    printf("[radio] GET %s -> HTTP %d (%ums)\n", host, code, (unsigned)(millis() - t0));
+    bool ok = false;
+    if (code == HTTP_CODE_OK) {
+        WiFiClient *stream = http.getStreamPtr();
+        ok = parse_stations(*stream);
+    }
+    http.end();
+    return ok;
+}
+
+// 从 /json/servers 拉取全部镜像节点名，写入 out（域名字符串）。返回节点数量。
+// 注意：servers 里的 ip 可能是 IPv6（ESP32 WiFi 无 IPv6），只取 name 字段做 DNS。
+size_t discover_nodes(char out[][64], size_t cap) {
+    size_t cnt = 0;
+    HTTPClient http;
+    WiFiClient client;
+    if (!http.begin(client, "http://all.api.radio-browser.info/json/servers")) return 0;
+    http.useHTTP10(true);
+    http.setTimeout(8000);
+    http.setUserAgent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+    if (http.GET() == HTTP_CODE_OK) {
+        WiFiClient *stream = http.getStreamPtr();
+        JsonDocument doc;
+        if (!deserializeJson(doc, *stream)) {
+            for (JsonObject o : doc.as<JsonArray>()) {
+                const char *name = o["name"] | "";
+                if (name[0] == '\0' || cnt >= cap) continue;
+                snprintf(out[cnt], 64, "%s", name);
+                ++cnt;
+                printf("[radio] discovered node: %s\n", out[cnt - 1]);
+            }
+        }
+    }
+    http.end();
+    return cnt;
+}
+
 void fetch_stations_task(void *arg) {
     (void)arg;
     if (WiFi.status() != WL_CONNECTED) {
@@ -105,29 +167,16 @@ void fetch_stations_task(void *arg) {
         return;
     }
     bool ok = false;
-    for (const char *node : kApiNodes) {
-        HTTPClient http;
-        WiFiClient client;
-        if (!http.begin(client, node)) {
-            printf("[radio] begin failed: %s\n", node);
-            continue;
-        }
-        http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-        http.useHTTP10(true);              // 避免 chunked，返回原始 JSON 码流给 ArduinoJson
-        http.setTimeout(12000);
-        http.setUserAgent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                          "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
-        http.addHeader("Accept-Encoding", "identity");
-        const uint32_t t0 = millis();
-        const int code = http.GET();
-        printf("[radio] GET %s -> HTTP %d (%ums)\n", node, code, (unsigned)(millis() - t0));
-        if (code == HTTP_CODE_OK) {
-            WiFiClient *stream = http.getStreamPtr();
-            ok = parse_stations(*stream);
-            http.end();
-            if (ok) break;
-        } else {
-            http.end();
+    // 第一轮：静态节点
+    for (size_t i = 0; i < kApiHostCount && !ok; ++i) {
+        ok = fetch_from(kApiHosts[i]);
+    }
+    // 第二轮：静态全失败 → 动态发现镜像再试（应对写死节点临时宕机）
+    if (!ok) {
+        char nodes[8][64] = {};
+        size_t n = discover_nodes(nodes, 8);
+        for (size_t i = 0; i < n && !ok; ++i) {
+            ok = fetch_from(nodes[i]);
         }
     }
     if (ok) {

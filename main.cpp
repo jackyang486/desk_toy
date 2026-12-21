@@ -27,6 +27,9 @@
 #include "battery.h"
 #include "power_on_notice.h"
 
+static char  g_home_bg_path[256] = {0};   // 常驻缓冲：LVGL 只存路径指针、异步解码
+static bool  g_home_bg_ready = false;
+
 /*==================== NTP 时间同步（已从 weather.cpp 迁移到此处） ====================*/
 // NTP服务器
 static const char ntpServerName[] = "ntp6.aliyun.com";
@@ -288,6 +291,24 @@ static void ui_task(void *parameter);
 static TaskHandle_t ui_task_handle = NULL;   // 用于观测 ui_task 栈水位，便于把栈调到合适大小
 
 //=========== 主屏加载完成时间 ==========
+// 复用相册单例扫描并随机取一张，完整路径拷到 g_home_bg_path；返回是否成功
+static bool pick_random_home_bg() {
+    auto &album = Photo_album::GetInstance();
+    album.scan_image();
+    const char *p = album.getRandomImagePath();
+    if (p == nullptr || p[0] == '\0') return false;
+    snprintf(g_home_bg_path, sizeof(g_home_bg_path), "%s", p);   // 拷到独立常驻缓冲
+    printf("[HomeBG] picked: %s\n", g_home_bg_path);
+    return true;
+}
+
+// 把已选好的随机图片应用到 home 背景（screen 背景绘制在子对象图标下层）
+static void apply_home_bg() {
+    if (!g_home_bg_ready || guider_ui.screen_home == nullptr) return;
+    lv_obj_set_style_bg_image_src(guider_ui.screen_home, g_home_bg_path, 0);
+    lv_obj_set_style_bg_image_opa(guider_ui.screen_home, LV_OPA_COVER, 0);
+}
+
 void main_sreen_loaded(SCREEN_LOAD_STAUS loadStatus){
    if(loadStatus == LOADED){
     printf("Free INTERNAL heap: %lu\n", heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
@@ -301,7 +322,9 @@ void setup() {
   Serial.begin(115200);
   lvgl_user_init();    //lvgl初始化
   battery_init();      //电量检测：ADC 初始化 + 30s 检测定时器（内部创建 LVGL 定时器）
-  board.board_init();  //ESP32S3硬件初始化
+  board.board_init();  //ESP32S3硬件初始化（内部挂载 SD 卡）
+  g_home_bg_ready = pick_random_home_bg();   // SD 挂载后复用相册扫描，随机取一张作为 home 背景
+  apply_home_bg();     // 开机首次 home 已加载但事件回调尚未注册，这里手动应用一次
   usb_disk_init();     //U盘模式：开机注册 USB MSC 接口（平时隐藏介质，进入模式才暴露 SD 卡）
   auto& wifiConfig = wifi_config::GetInstance(); 
   wifiConfig.initial(); 
