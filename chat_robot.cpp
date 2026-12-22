@@ -24,6 +24,7 @@
 #include "music.h"
 #include "music_audio.h"
 #include "usb_camera.h"
+#include "esp_efc_codec.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -218,7 +219,232 @@ void InitMcpTools() {
                     }
   );
 }
+
+// ============ EFC 表情动画播放子系统 ============
+// 表情 GIF 已离线转成 EFC 放 SD 卡：/emotion/<表情包>/<表情名>.efc
+// 解码器引用 blob（不拷贝），帧间预测要求帧缓冲跨帧持久、顺序解码。
+namespace {
+constexpr int kEfcW = 240;
+constexpr int kEfcH = 240;
+constexpr uint32_t kEfcFrameIntervalMs = 60;   // ~16.7fps
+constexpr int kEfcImgY = 35;                   // 表情下移 35px（屏幕上部，消息条在其下方）
+// 4 套表情包（长按切换），素材目录 /emotion/<包名>/<表情名>.efc
+static const char* const kEfcPacks[] = {
+    "big_black_eyes", "cartoon_girl", "pikachu", "plush_car"
+};
+constexpr int kEfcPackCount = sizeof(kEfcPacks) / sizeof(kEfcPacks[0]);
+static int g_efc_pack_idx = 1;                 // 当前表情包索引（1 = cartoon_girl 默认）
+// 表情透明区（GIF 转 EFC 时填洋红 0xF81F）替换成此色，与屏幕背景一致以融合
+constexpr uint16_t kEfcBgColor = 0xFFFF;       // RGB565 白色
+
+static lv_obj_t*       g_efc_img = nullptr;     // 表情动画显示控件（240x240）
+static lv_image_dsc_t  g_efc_dsc;                // 图像描述符，data 指向显示缓冲
+static uint8_t*        g_efc_blob = nullptr;     // 当前 EFC 文件数据（PSRAM）
+static size_t          g_efc_blob_size = 0;      // EFC 文件字节数
+static uint16_t*       g_efc_frame = nullptr;    // 解码器帧缓冲（PSRAM，保留原始帧供帧间预测）
+static uint16_t*       g_efc_display = nullptr;  // 显示缓冲（PSRAM，洋红已替换为背景色）
+static esp_efc_dec_handle_t g_efc_dec = nullptr;
+static lv_timer_t*     g_efc_timer = nullptr;
+static int             g_efc_index = 0;          // 下一帧索引（顺序解码）
+static int             g_efc_count = 0;
+
+// 停止播放并释放当前 EFC 资源（不销毁 image 控件）
+static void efc_stop() {
+  if (g_efc_timer != nullptr) {
+    lv_timer_delete(g_efc_timer);
+    g_efc_timer = nullptr;
+  }
+  if (g_efc_dec != nullptr) {
+    esp_efc_dec_close(g_efc_dec);
+    g_efc_dec = nullptr;
+  }
+  if (g_efc_blob != nullptr) {
+    heap_caps_free(g_efc_blob);
+    g_efc_blob = nullptr;
+  }
+  g_efc_index = 0;
+  g_efc_count = 0;
 }
+
+// 把解码帧复制到显示缓冲，并将透明填充色（洋红 0xF81F）替换为背景色。
+// 容差匹配洋红（R 高、G 低、B 高），覆盖量化后近似色，避免表情周围残留洋红边。
+static void efc_copy_to_display() {
+  if (g_efc_frame == nullptr || g_efc_display == nullptr) return;
+  const int n = kEfcW * kEfcH;
+  for (int i = 0; i < n; i++) {
+    uint16_t px = g_efc_frame[i];
+    int r = (px >> 11) & 0x1F;   // RGB565: R 5bit
+    int g = (px >> 5) & 0x3F;    // G 6bit
+    int b = px & 0x1F;           // B 5bit
+    if (r >= 28 && g <= 3 && b >= 28) {
+      g_efc_display[i] = kEfcBgColor;
+    } else {
+      g_efc_display[i] = px;
+    }
+  }
+}
+
+// 帧播放回调（LVGL 线程）：解码下一帧并刷新显示
+static void efc_timer_cb(lv_timer_t* /*timer*/) {
+  if (g_efc_dec == nullptr || g_efc_frame == nullptr || g_efc_img == nullptr) {
+    return;
+  }
+  if (g_efc_index >= g_efc_count) {
+    g_efc_index = 0;  // 循环播放
+  }
+  esp_efc_err_t err = esp_efc_dec_frame(g_efc_dec, g_efc_index, g_efc_frame);
+  if (err != ESP_EFC_OK) {
+    // 解码失败：回到第一帧需要重新 open（帧间预测状态已乱）
+    esp_efc_dec_close(g_efc_dec);
+    g_efc_dec = nullptr;
+    if (esp_efc_dec_open(g_efc_blob, g_efc_blob_size, &g_efc_dec) == ESP_EFC_OK) {
+      esp_efc_dec_frame(g_efc_dec, 0, g_efc_frame);
+      efc_copy_to_display();
+      g_efc_index = 1;
+    }
+    return;
+  }
+  efc_copy_to_display();
+  g_efc_index++;
+  lv_image_cache_drop(&g_efc_dsc);   // 丢弃该源缓存，确保显示最新帧缓冲
+  lv_obj_invalidate(g_efc_img);
+}
+
+// 创建表情动画控件（只调一次，robot_ui_attach_once 里调用）
+static void efc_img_create() {
+  if (g_efc_img != nullptr) return;
+  if (guider_ui.screen_robot == nullptr) return;
+
+  g_efc_frame = (uint16_t*)heap_caps_malloc(kEfcW * kEfcH * 2,
+                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  g_efc_display = (uint16_t*)heap_caps_malloc(kEfcW * kEfcH * 2,
+                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (g_efc_frame == nullptr || g_efc_display == nullptr) {
+    ESP_LOGE("EFC", "no PSRAM for frame buffers");
+    if (g_efc_frame) { heap_caps_free(g_efc_frame); g_efc_frame = nullptr; }
+    if (g_efc_display) { heap_caps_free(g_efc_display); g_efc_display = nullptr; }
+    return;
+  }
+  memset(g_efc_frame, 0, kEfcW * kEfcH * 2);
+  memset(g_efc_display, 0, kEfcW * kEfcH * 2);
+
+  g_efc_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+  g_efc_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+  g_efc_dsc.header.w = kEfcW;
+  g_efc_dsc.header.h = kEfcH;
+  g_efc_dsc.header.stride = kEfcW * 2;
+  g_efc_dsc.header.flags = 0;
+  g_efc_dsc.data_size = kEfcW * kEfcH * 2;
+  g_efc_dsc.data = (const uint8_t*)g_efc_display;
+
+  // EFC 动画占屏幕上部 240x240，去掉整屏默认背景图，背景色与表情透明区一致以融合
+  lv_obj_set_style_bg_img_src(guider_ui.screen_robot, NULL, LV_PART_MAIN | LV_STATE_DEFAULT);
+  lv_obj_set_style_bg_color(guider_ui.screen_robot, lv_color_hex(0xFFFFFF), LV_PART_MAIN | LV_STATE_DEFAULT);
+  lv_obj_set_style_bg_opa(guider_ui.screen_robot, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
+
+  g_efc_img = lv_image_create(guider_ui.screen_robot);
+  lv_obj_set_pos(g_efc_img, 0, kEfcImgY);
+  lv_obj_set_size(g_efc_img, kEfcW, kEfcH);
+  lv_image_set_src(g_efc_img, &g_efc_dsc);
+}
+
+// 播放指定表情：读取 EFC 文件、open 解码器、解码首帧、启动 timer
+// 加载失败时填充明显提示色（洋红），便于区分"素材缺失"与"程序卡死"
+static void efc_show_error() {
+  if (g_efc_display == nullptr || g_efc_img == nullptr) return;
+  for (int i = 0; i < kEfcW * kEfcH; i++) g_efc_display[i] = 0xF81F;  // RGB565 洋红
+  lv_obj_clear_flag(g_efc_img, LV_OBJ_FLAG_HIDDEN);
+  lv_image_cache_drop(&g_efc_dsc);
+  lv_obj_invalidate(g_efc_img);
+}
+
+static void efc_play(const char* name) {
+  if (g_efc_img == nullptr || g_efc_frame == nullptr || g_efc_display == nullptr) return;
+
+  efc_stop();
+
+  // 注意：SD_MMC.open 用 POSIX 路径（/emotion/...），S: 只是 LVGL 显示盘符
+  // 当前包缺该表情时（如 plush_car 缺 shocked/thinking），回退到 neutral
+  const char* pack = kEfcPacks[g_efc_pack_idx];
+  char check[128];
+  snprintf(check, sizeof(check), "/emotion/%s/%s.efc", pack, name);
+  if (!SD_MMC.exists(check)) {
+    ESP_LOGW("EFC", "missing %s, fallback to neutral", check);
+    name = "neutral";
+  }
+  char path[128];
+  snprintf(path, sizeof(path), "/emotion/%s/%s.efc", pack, name);
+  File f = SD_MMC.open(path, "r");
+  if (!f) {
+    ESP_LOGW("EFC", "open failed: %s", path);
+    efc_show_error();
+    return;
+  }
+  const size_t sz = f.size();
+  if (sz == 0 || sz > 4 * 1024 * 1024) {
+    f.close();
+    ESP_LOGW("EFC", "bad size: %s %u", path, (unsigned)sz);
+    efc_show_error();
+    return;
+  }
+  g_efc_blob = (uint8_t*)heap_caps_malloc(sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (g_efc_blob == nullptr) {
+    f.close();
+    ESP_LOGE("EFC", "no PSRAM for blob");
+    efc_show_error();
+    return;
+  }
+  if (f.read(g_efc_blob, sz) != sz) {
+    f.close();
+    heap_caps_free(g_efc_blob);
+    g_efc_blob = nullptr;
+    ESP_LOGE("EFC", "read incomplete: %s", path);
+    efc_show_error();
+    return;
+  }
+  f.close();
+  g_efc_blob_size = sz;
+
+  if (esp_efc_dec_open(g_efc_blob, sz, &g_efc_dec) != ESP_EFC_OK) {
+    ESP_LOGE("EFC", "dec_open failed: %s", path);
+    heap_caps_free(g_efc_blob);
+    g_efc_blob = nullptr;
+    efc_show_error();
+    return;
+  }
+  esp_efc_dec_info_t info;
+  esp_efc_dec_get_info(g_efc_dec, &info);
+  g_efc_count = info.frame_count > 0 ? info.frame_count : 1;
+  g_efc_index = 0;
+  memset(g_efc_frame, 0, kEfcW * kEfcH * 2);
+  esp_efc_dec_frame(g_efc_dec, 0, g_efc_frame);
+  efc_copy_to_display();
+  g_efc_index = 1;
+  lv_obj_clear_flag(g_efc_img, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_invalidate(g_efc_img);
+
+  g_efc_timer = lv_timer_create(efc_timer_cb, kEfcFrameIntervalMs, nullptr);
+  ESP_LOGI("EFC", "play %s: %dx%d %d frames", path, info.width, info.height, g_efc_count);
+}
+
+// 显示/隐藏表情控件（识图模式切换用）
+static void efc_set_visible(bool visible) {
+  if (g_efc_img == nullptr) return;
+  if (visible) {
+    lv_obj_clear_flag(g_efc_img, LV_OBJ_FLAG_HIDDEN);
+  } else {
+    lv_obj_add_flag(g_efc_img, LV_OBJ_FLAG_HIDDEN);
+  }
+}
+
+// 切换到下一个表情包（长按调用）：返回切换后的包名
+static const char* efc_switch_pack() {
+  g_efc_pack_idx = (g_efc_pack_idx + 1) % kEfcPackCount;
+  ESP_LOGI("EFC", "switch pack -> %s", kEfcPacks[g_efc_pack_idx]);
+  return kEfcPacks[g_efc_pack_idx];
+}
+}  // namespace (EFC 播放子系统)
+}  // namespace (InitMcpTools 等)
 
 void SetEmotion(const std::string& emotion) {
   if (guider_ui.screen_robot == nullptr) {
@@ -228,41 +454,16 @@ void SetEmotion(const std::string& emotion) {
     return;  // 识图模式中：机器人屏背景被图片占用，退出识图模式后统一恢复表情
   }
 
-  static const std::map<std::string, const char*> emotion_map = {
-      {"neutral", "S:/image/neutral.jpg"},
-      {"happy", "S:/image/happy.jpg"},
-      {"laughing", "S:/image/laughing.jpg"},
-      {"funny", "S:/image/funny.jpg"},
-      {"sad", "S:/image/sad.jpg"},
-      {"angry", "S:/image/angry.jpg"},
-      {"crying", "S:/image/crying.jpg"},
-      {"loving", "S:/image/loving.jpg"},
-      {"embarrassed", "S:/image/embarrassed.jpg"},
-      {"surprised", "S:/image/surprised.jpg"},
-      {"shocked", "S:/image/shocked.jpg"},
-      {"thinking", "S:/image/thinking.jpg"},
-      {"winking", "S:/image/winking.jpg"},
-      {"cool", "S:/image/cool.jpg"},
-      {"relaxed", "S:/image/relaxed.jpg"},
-      {"delicious", "S:/image/delicious.jpg"},
-      {"kissy", "S:/image/kissy.jpg"},
-      {"confident", "S:/image/confident.jpg"},
-      {"sleepy", "S:/image/sleep.jpg"},
-      {"silly", "S:/image/silly.jpg"},
-      {"confused", "S:/image/confused.jpg"},
-  };
-
+  // 校验表情名合法性（素材目录里每个表情名对应一个 .efc）
   const std::string normalized = emotion.empty() ? "neutral" : emotion;
-  const auto it = emotion_map.find(normalized);
-  const char* image_path = (it != emotion_map.end()) ? it->second : "S:/image/neutral.jpg";
+  bool valid = std::find(kEmotionOrder.begin(), kEmotionOrder.end(), normalized)
+               != kEmotionOrder.end();
+  const char* name = valid ? normalized.c_str() : "neutral";
 
   if (g_current_emotion != normalized) {
     // 鱼缸页承载会话时 screen_robot 可能尚未创建（直接开机进鱼缸页）：
-    // 跳过写入只记去重标记，表情图等回到机器人页后随下一次表情事件刷新
-    if (guider_ui.screen_robot != nullptr) {
-      lv_obj_set_style_bg_img_src(guider_ui.screen_robot, image_path, LV_PART_MAIN | LV_STATE_DEFAULT);
-      lv_obj_set_style_bg_image_opa(guider_ui.screen_robot, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
-    }
+    // 跳过播放只记去重标记，表情等回到机器人页后随下一次表情事件刷新
+    efc_play(name);
     g_current_emotion = normalized;
   }
 }
@@ -334,6 +535,8 @@ static void chat_ui_apply_timer_cb(lv_timer_t *timer) {
       // 显示（字面量常驻 rodata，LVGL 异步解码安全）。置 g_vision_mode 让
       // 表情更新跳过，退出靠 self.photo_album.close 或离页复位
       g_vision_mode = true;
+      efc_stop();                 // 停止表情动画，让整屏显示照片
+      efc_set_visible(false);
       lv_obj_set_style_bg_img_src(guider_ui.screen_robot, "S:/capture.jpg",
                                   LV_PART_MAIN | LV_STATE_DEFAULT);
       lv_obj_set_style_bg_image_opa(guider_ui.screen_robot, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
@@ -345,7 +548,9 @@ static void chat_ui_apply_timer_cb(lv_timer_t *timer) {
       const char* path = Photo_album::GetInstance().getRandomImagePath();
       if (path != nullptr && path[0] != '\0') {
         g_vision_mode = true;
-        // 表情与图片共用机器人屏背景图：识图模式直接换背景
+        // 识图模式：停止表情动画并隐藏控件，整屏显示随机图片
+        efc_stop();
+        efc_set_visible(false);
         lv_obj_set_style_bg_img_src(guider_ui.screen_robot, path, LV_PART_MAIN | LV_STATE_DEFAULT);
         lv_obj_set_style_bg_image_opa(guider_ui.screen_robot, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
       }
@@ -355,6 +560,10 @@ static void chat_ui_apply_timer_cb(lv_timer_t *timer) {
     g_pending_vision_exit = false;
     if (g_vision_mode) {
       g_vision_mode = false;
+      // 恢复表情模式的融合背景（识图时背景被换成照片）
+      lv_obj_set_style_bg_img_src(guider_ui.screen_robot, NULL, LV_PART_MAIN | LV_STATE_DEFAULT);
+      lv_obj_set_style_bg_color(guider_ui.screen_robot, lv_color_hex(0xFFFFFF), LV_PART_MAIN | LV_STATE_DEFAULT);
+      lv_obj_set_style_bg_opa(guider_ui.screen_robot, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
       g_current_emotion = "";  // 清空去重标记，强制表情重绘
       SetEmotion("happy");
     }
@@ -516,24 +725,39 @@ static int match_song_index(const std::string& want) {
   return -1;
 }
 
+// 长按：切换表情包（4 套循环），用当前表情在新包里重新播放
 static void RobotWinLongPressCb(lv_event_t *event) {
   if (event == nullptr) {
     return;
   }
 
   const auto code = lv_event_get_code(event);
-  if (code != LV_EVENT_LONG_PRESSED && code != LV_EVENT_LONG_PRESSED_REPEAT) {
+  // 只响应首次长按，忽略 LONG_PRESSED_REPEAT，避免按住不放连续切包
+  if (code != LV_EVENT_LONG_PRESSED) {
     return;
   }
 
-  if (g_current_emotion.empty()) {
-    g_current_emotion = "neutral";
+  efc_switch_pack();  // 切到下一个表情包
+
+  // 强制用新包重播当前表情：清空去重标记
+  std::string cur = g_current_emotion.empty() ? std::string("neutral") : g_current_emotion;
+  g_current_emotion.clear();
+  SetEmotion(cur);
+}
+
+// 短按：切换表情（21 个循环），与长按互斥
+static void RobotWinShortClickCb(lv_event_t *event) {
+  if (event == nullptr) {
+    return;
+  }
+  if (lv_event_get_code(event) != LV_EVENT_SHORT_CLICKED) {
+    return;
   }
 
-  auto it = std::find(kEmotionOrder.begin(), kEmotionOrder.end(), g_current_emotion);
+  std::string cur = g_current_emotion.empty() ? std::string("neutral") : g_current_emotion;
+  auto it = std::find(kEmotionOrder.begin(), kEmotionOrder.end(), cur);
   size_t index = (it == kEmotionOrder.end()) ? 0 : std::distance(kEmotionOrder.begin(), it);
   index = (index + 1) % kEmotionOrder.size();
-
   SetEmotion(kEmotionOrder[index]);
 }
 
@@ -621,7 +845,9 @@ static void robot_ui_attach_once() {
   // 长按必须绑定到真正可交互的对象，并允许事件冒泡到父对象，否则容器在某些页面状态下不会触发。
   lv_obj_add_flag(guider_ui.screen_robot, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_add_event_cb(guider_ui.screen_robot, RobotWinLongPressCb, LV_EVENT_LONG_PRESSED, nullptr);
+  lv_obj_add_event_cb(guider_ui.screen_robot, RobotWinShortClickCb, LV_EVENT_SHORT_CLICKED, nullptr);
   lv_obj_set_style_text_font(guider_ui.screen_robot_label_msg, &font_puhui_16_4,  LV_PART_MAIN|LV_STATE_DEFAULT);
+  efc_img_create();   // 创建 EFC 表情动画控件（240x240，屏幕上部）
   SetEmotion("happy");
 }
 
@@ -1058,6 +1284,7 @@ void robot_win_load(SCREEN_LOAD_STAUS loadstatus){
         g_pending_capture_show = false;
         g_pending_next_photo = false;
         g_current_emotion.clear();   // 清空表情去重标记，下次进页强制重绘表情
+        efc_stop();                  // 停止 EFC 动画，释放 blob/解码器资源
         // 无后台任务占用时挂起引擎、释放摄像头、聊天任务自删（播歌/通话中离页则不动）
         chat_host_teardown();
    }
